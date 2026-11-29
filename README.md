@@ -14,7 +14,7 @@ neural.
 > guardanapo sujo, a taxa de acerto é menor; esses itens vão no lixo comum.
 
 Trabalho prático de **CCC309 – Processamento de Imagens e Visão Computacional** (UPF, 2026/2),
-Prof. Dr. Rafael Rieder. Equipe: João Henrique Menezes, Guilherme Vieira e Pablo.
+Prof. Dr. Rafael Rieder. Equipe: João Menezes, Guilherme Vieira e Pablo Jung.
 
 ## 🎥 Vídeo de demonstração
 
