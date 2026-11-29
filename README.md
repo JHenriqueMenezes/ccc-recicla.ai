@@ -65,8 +65,9 @@ python scripts/app.py --camera 0                                 # já abre com 
 python scripts/app.py --camera http://IP_DO_CELULAR:4747/video   # DroidCam
 ```
 
-- **Abrir imagem...** abre uma foto (JPG, PNG, BMP ou WEBP). `<` e `>` (ou as setas do
-  teclado) passam pelas outras fotos da mesma pasta.
+- **Abrir arquivo...** abre uma foto (JPG, PNG, BMP, WEBP ou TIFF) ou um vídeo (MP4, AVI,
+  MOV, MKV ou WEBM, tocado no ritmo original e analisado quadro a quadro). Com fotos, `<` e
+  `>` (ou as setas do teclado) passam pelas outras fotos da mesma pasta.
 - **Ligar câmera** classifica o vídeo ao vivo. No campo ao lado vai o índice da webcam
   (`0`, `1`...) ou a URL do vídeo (DroidCam). Com a câmera, a confiança é uma média dos
   últimos quadros e o contorno é atualizado a cada segmentação terminada (com GrabCut,

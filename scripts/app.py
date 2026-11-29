@@ -6,7 +6,8 @@ Uso:
     python scripts/app.py --camera http://IP_DO_CELULAR:4747/video    # DroidCam
     python scripts/app.py --modelo caminho/outro_modelo.onnx
 
-Foto: "Abrir imagem..."; "<" e ">" (ou as setas) percorrem as outras fotos da mesma pasta.
+Foto: "Abrir arquivo..."; "<" e ">" (ou as setas) percorrem as outras fotos da mesma pasta.
+Vídeo: "Abrir arquivo..." também aceita MP4, AVI, MOV, MKV e WEBM, tocados no ritmo original.
 Câmera: "Ligar câmera" classifica o vídeo ao vivo; "Capturar" (ou espaço) congela o quadro atual.
 "Usar só o centro" classifica apenas a região dentro do retângulo.
 "Destacar objeto" localiza o objeto com src/segmentacao.py (GrabCut ou Otsu) e desenha o
@@ -33,7 +34,8 @@ sys.path.insert(0, str(RAIZ))
 from src.classificador import Classificador  # noqa: E402
 from src.segmentacao import Segmentacao, segmentar  # noqa: E402
 
-EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+EXT_VIDEO = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 LIMIAR_CONFIANCA = 0.85
 VISOR = (640, 480)
 MINIATURA = 200
@@ -78,13 +80,20 @@ def recorte_central(img: np.ndarray, frac: float) -> np.ndarray:
 
 
 class Camera:
-    """Lê os quadros numa thread e guarda só o mais recente, para o vídeo não acumular atraso."""
+    """Lê os quadros numa thread e guarda só o mais recente, para o vídeo não acumular atraso.
+
+    Aceita webcam (índice), URL (DroidCam) ou arquivo de vídeo; o arquivo é lido no ritmo do
+    próprio FPS, senão ele acabaria em menos de um segundo.
+    """
 
     def __init__(self, fonte_video: str):
+        self.arquivo = not fonte_video.isdigit() and Path(fonte_video).is_file()
         self.cap = cv2.VideoCapture(int(fonte_video) if fonte_video.isdigit() else fonte_video)
         if not self.cap.isOpened():
             self.cap.release()
-            raise OSError(f"Não consegui abrir a câmera {fonte_video!r}.")
+            raise OSError(f"Não consegui abrir {'o vídeo' if self.arquivo else 'a câmera'} {fonte_video!r}.")
+        fps = self.cap.get(cv2.CAP_PROP_FPS) if self.arquivo else 0
+        self.intervalo = (1 / fps if 0 < fps < 240 else 1 / 30) if self.arquivo else 0
         self.quadro: np.ndarray | None = None
         self.contador = 0
         self.ativa = True
@@ -92,12 +101,16 @@ class Camera:
         threading.Thread(target=self._ler, daemon=True).start()
 
     def _ler(self) -> None:
+        proximo = time.perf_counter()
         while self.ativa:
             ok, quadro = self.cap.read()
             if not ok:
                 break
             with self.trava:
                 self.quadro, self.contador = quadro, self.contador + 1
+            if self.intervalo:
+                proximo += self.intervalo
+                time.sleep(max(0.0, proximo - time.perf_counter()))
         self.ativa = False
         self.cap.release()
 
@@ -143,7 +156,7 @@ class App:
 
         entrada = ttk.Frame(raiz)
         entrada.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        self.botao(entrada, "Abrir imagem...", self.escolher).pack(side="left")
+        self.botao(entrada, "Abrir arquivo...", self.escolher).pack(side="left")
         self.botao(entrada, "<", lambda: self.navegar(-1), width=3).pack(side="left", padx=(8, 0))
         self.botao(entrada, ">", lambda: self.navegar(1), width=3).pack(side="left")
         ttk.Separator(entrada, orient="vertical").pack(side="left", fill="y", padx=12)
@@ -260,11 +273,18 @@ class App:
 
     def escolher(self) -> None:
         caminho = filedialog.askopenfilename(
-            title="Escolha uma imagem",
-            filetypes=[("Imagens", "*.jpg *.jpeg *.png *.bmp *.webp"), ("Todos os arquivos", "*.*")])
+            title="Escolha uma imagem ou um vídeo",
+            filetypes=[("Imagens e vídeos", " ".join(f"*{e}" for e in sorted(EXT | EXT_VIDEO))),
+                       ("Imagens", " ".join(f"*{e}" for e in sorted(EXT))),
+                       ("Vídeos", " ".join(f"*{e}" for e in sorted(EXT_VIDEO))),
+                       ("Todos os arquivos", "*.*")])
         if caminho:
             self.desligar_camera()
             p = Path(caminho)
+            if p.suffix.lower() in EXT_VIDEO:
+                self.fonte_camera.set(str(p))
+                self.alternar_camera()
+                return
             self.arquivos = sorted(f for f in p.parent.iterdir() if f.suffix.lower() in EXT)
             self.indice = self.arquivos.index(p) if p in self.arquivos else 0
             self.carregar(p)
@@ -309,7 +329,8 @@ class App:
         self.seg_geracao += 1
         self.botao_camera.config(text="Desligar câmera")
         self.botao_capturar.state(["!disabled"])
-        self.nome_arquivo.config(text=f"Câmera {fonte_video} (ao vivo)")
+        self.nome_arquivo.config(text=f"{Path(fonte_video).name} (vídeo)" if self.camera.arquivo
+                                 else f"Câmera {fonte_video} (ao vivo)")
         self.quadro_camera()
 
     def desligar_camera(self) -> None:
@@ -341,7 +362,7 @@ class App:
             return
         if not cam.ativa:
             self.desligar_camera()
-            self.nome_arquivo.config(text="A câmera parou de enviar imagens")
+            self.nome_arquivo.config(text="Fim do vídeo" if cam.arquivo else "A câmera parou de enviar imagens")
             return
         quadro, contador = cam.ler()
         if quadro is not None and contador != self.ultimo_quadro:
