@@ -14,8 +14,12 @@ import cv2
 import numpy as np
 
 LADO_MAX = 400
+LADO_MIN = 8
+"""Imagens menores que isso (depois da redução) não são segmentadas."""
 MARGEM = 0.05
 AREA_MIN = 0.02
+VARIACAO_MIN = 2.0
+"""Desvio padrão de cor mínimo dentro do retângulo; abaixo disso a região é lisa e não há objeto."""
 METODOS = ("grabcut", "otsu")
 
 
@@ -60,6 +64,18 @@ def _retangulo_reduzido(retangulo: tuple[int, int, int, int] | None, escala: flo
     return mx, my, w - 2 * mx, h - 2 * my
 
 
+def _sem_objeto(filtrada: np.ndarray, rect: tuple[int, int, int, int]) -> bool:
+    """Imagem minúscula ou retângulo liso (parede, folha em branco): não há o que separar.
+
+    Sem isso, o Otsu acharia um "objeto" do tamanho do retângulo numa imagem em branco.
+    """
+    h, w = filtrada.shape[:2]
+    if min(h, w) < LADO_MIN:
+        return True
+    x, y, rw, rh = rect
+    return float(filtrada[y:y + rh, x:x + rw].reshape(-1, 3).std(axis=0).max()) < VARIACAO_MIN
+
+
 def _otsu(filtrada: np.ndarray, rect: tuple[int, int, int, int]) -> np.ndarray:
     """Limiar de Otsu com a polaridade que deixa a borda da imagem majoritariamente como fundo."""
     cinza = cv2.GaussianBlur(cv2.cvtColor(filtrada, cv2.COLOR_BGR2GRAY), (5, 5), 0)
@@ -75,9 +91,14 @@ def _otsu(filtrada: np.ndarray, rect: tuple[int, int, int, int]) -> np.ndarray:
 
 def _grabcut(filtrada: np.ndarray, rect: tuple[int, int, int, int]) -> np.ndarray:
     """GrabCut iniciado pelo retângulo; objeto = pixels marcados como frente certa ou provável."""
+    # Com a imagem quase toda de uma cor, o cv2.grabCut pode não terminar (modelo de cores
+    # degenerado). Trocar o bit menos significativo de alguns pixels (±1 de intensidade, com
+    # semente fixa) evita isso sem mudar o resultado.
+    ruido = np.random.default_rng(0).integers(0, 2, filtrada.shape, dtype=np.uint8)
+    entrada = np.bitwise_xor(filtrada, ruido)
     m = np.zeros(filtrada.shape[:2], np.uint8)
     fundo, frente = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
-    cv2.grabCut(filtrada, m, rect, fundo, frente, 3, cv2.GC_INIT_WITH_RECT)
+    cv2.grabCut(entrada, m, rect, fundo, frente, 3, cv2.GC_INIT_WITH_RECT)
     return np.where((m == cv2.GC_FGD) | (m == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
 
 
@@ -100,7 +121,10 @@ def segmentar(img_bgr: np.ndarray, retangulo: tuple[int, int, int, int] | None =
     rect = _retangulo_reduzido(retangulo, escala, w, h)
 
     filtrada = cv2.bilateralFilter(img_r, d=9, sigmaColor=75, sigmaSpace=75)
-    mascara = _grabcut(filtrada, rect) if metodo == "grabcut" else _otsu(filtrada, rect)
+    if _sem_objeto(filtrada, rect):
+        mascara = np.zeros((h, w), np.uint8)
+    else:
+        mascara = _grabcut(filtrada, rect) if metodo == "grabcut" else _otsu(filtrada, rect)
 
     elem = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     mascara = cv2.morphologyEx(mascara, cv2.MORPH_OPEN, elem, iterations=2)

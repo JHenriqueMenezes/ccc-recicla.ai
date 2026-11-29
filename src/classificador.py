@@ -27,8 +27,7 @@ def preparar(img: np.ndarray, size: int = 224) -> np.ndarray:
 class Classificador:
     def __init__(self, modelo_onnx: str, size: int = 224, nomes: list[str] | None = None):
         self.net = cv2.dnn.readNetFromONNX(modelo_onnx)
-        self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
-        self.net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+        self.net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)  # CPU é o alvo padrão
         self.size = size
         self.nomes = nomes or NOMES
         n = len(self.probabilidades(np.zeros((size, size, 3), np.uint8)))

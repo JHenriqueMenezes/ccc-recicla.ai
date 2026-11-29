@@ -26,7 +26,7 @@ def centro(img: np.ndarray, frac: float) -> np.ndarray:
     if frac >= 1:
         return img
     h, w = img.shape[:2]
-    ch, cw = int(h * frac), int(w * frac)
+    ch, cw = max(1, int(h * frac)), max(1, int(w * frac))
     y, x = (h - ch) // 2, (w - cw) // 2
     return img[y:y + ch, x:x + cw]
 
