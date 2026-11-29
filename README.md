@@ -4,8 +4,8 @@ Classificação de resíduos domésticos em **orgânico** ou **reciclável** com
 computacional. O projeto usa um classificador YOLO leve (`yolo11n-cls`) exportado para
 ONNX e executado com OpenCV (`cv2.dnn`).
 
-O app recebe uma imagem, classifica o que está na região central e mostra a resposta com
-a confiança. O objeto é destacado na imagem com segmentação clássica (filtro bilateral,
+O app recebe uma foto ou o vídeo da câmera, classifica o que está na região central e mostra
+a resposta com a confiança e onde descartar. O objeto é destacado na imagem com segmentação clássica (filtro bilateral,
 GrabCut ou Otsu, morfologia e contornos), sem rede neural.
 
 > O modelo separa **orgânico** (restos de comida, cascas, folhas) de **reciclável**
@@ -23,7 +23,7 @@ ccc-recicla.ai/
 │   ├── classificador.py          # pré-processamento + inferência ONNX com cv2.dnn
 │   └── segmentacao.py            # localização do objeto (GrabCut ou Otsu, morfologia, contorno)
 ├── scripts/
-│   ├── interface_teste.py        # janela para escolher uma imagem e ver o resultado
+│   ├── app.py                    # app com interface gráfica: foto ou câmera ao vivo
 │   ├── classificar.py            # linha de comando: imagens, pastas ou câmera
 │   ├── testar_segmentacao.py     # mosaico com as etapas da segmentação de cada foto
 │   ├── preparar_classificacao.py # monta o dataset orgânico x reciclável
@@ -57,20 +57,29 @@ O modelo fica em `models/binario.onnx` (5,9 MB). Ele não é versionado no Git; 
 
 ## Uso
 
-### Interface de teste
+### App
 
 ```bash
-python scripts/interface_teste.py
+python scripts/app.py
+python scripts/app.py --camera 0                                 # já abre com a webcam
+python scripts/app.py --camera http://IP_DO_CELULAR:4747/video   # DroidCam
 ```
 
-- **Escolher imagem...** abre uma foto (JPG, PNG, BMP ou WEBP). `<` e `>` (ou as setas do
+- **Abrir imagem...** abre uma foto (JPG, PNG, BMP ou WEBP). `<` e `>` (ou as setas do
   teclado) passam pelas outras fotos da mesma pasta.
+- **Ligar câmera** classifica o vídeo ao vivo. No campo ao lado vai o índice da webcam
+  (`0`, `1`...) ou a URL do vídeo (DroidCam). Com a câmera, a confiança é uma média dos
+  últimos quadros e o contorno é atualizado a cada segmentação terminada (com GrabCut,
+  algumas vezes por segundo; com Otsu, quase todo quadro).
+- **Capturar** (ou espaço) congela o quadro atual e o analisa como foto.
+- O resultado vem com a cor da lixeira e onde descartar (marrom para orgânico; coleta
+  seletiva para reciclável, cores da Resolução CONAMA 275/2001).
 - **Usar só o centro** classifica apenas o que está dentro do retângulo; o controle
   deslizante muda o tamanho dele. Funciona melhor com o objeto grande e centralizado.
 - **Destacar objeto** localiza o objeto com `src/segmentacao.py` (GrabCut ou Otsu) e
   desenha o contorno com a classe e a confiança. É só visual: a classificação não muda.
 - **Mostrar etapas** exibe as etapas da segmentação (original, filtrada, máscara e contorno).
-- Abaixo de 85% de confiança a interface avisa que o modelo não tem certeza.
+- Abaixo de 85% de confiança o app avisa que o modelo não tem certeza.
 
 ### Linha de comando
 
