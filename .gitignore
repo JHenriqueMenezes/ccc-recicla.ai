@@ -17,12 +17,14 @@ env/
 /datasets/
 /data/
 
-# Modelos e pesos (exceto o .gitkeep)
+# Modelos e pesos, exceto os que o app usa (o classificador da equipe e o detector COCO)
 models/*
 !models/.gitkeep
 *.pt
 *.pth
 *.onnx
+!models/binario.onnx
+!models/detector.onnx
 
 # Saídas
 outputs/
