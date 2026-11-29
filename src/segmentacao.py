@@ -1,0 +1,132 @@
+"""Localização do objeto na imagem com processamento de imagem clássico (sem rede neural).
+
+Pipeline: redução para no máximo 400 px, filtro bilateral, segmentação (GrabCut ou Otsu),
+abertura e fechamento morfológicos e maior contorno externo. Serve para destacar o objeto;
+não participa da classificação.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+
+LADO_MAX = 400
+MARGEM = 0.05
+AREA_MIN = 0.02
+METODOS = ("grabcut", "otsu")
+
+
+@dataclass
+class Segmentacao:
+    mascara: np.ndarray
+    """uint8 (0/255) na resolução original."""
+    contorno: np.ndarray | None
+    """Pontos (N, 1, 2) na resolução original; None se nenhum objeto foi encontrado."""
+    bbox: tuple[int, int, int, int] | None
+    """(x, y, w, h) na resolução original; None se nenhum objeto foi encontrado."""
+    etapas: dict[str, np.ndarray] = field(default_factory=dict)
+    """Imagens BGR na resolução reduzida: "original", "filtrada", "mascara", "contorno"."""
+    tempo_ms: float = 0.0
+
+
+def para_bgr(img: np.ndarray) -> np.ndarray:
+    """Converte imagem em tons de cinza ou com canal alfa (8 ou 16 bits) para BGR de 8 bits."""
+    if img.dtype == np.uint16:
+        img = (img >> 8).astype(np.uint8)
+    if img.ndim == 2 or img.shape[2] == 1:
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    if img.shape[2] == 4:
+        return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    return img
+
+
+def _retangulo_reduzido(retangulo: tuple[int, int, int, int] | None, escala: float,
+                        w: int, h: int) -> tuple[int, int, int, int]:
+    """Escala o retângulo para a imagem reduzida e o limita às bordas dela.
+
+    Sem retângulo, ou se ele cobrir a imagem inteira, usa a imagem com margem de 5% em cada
+    lado: o GrabCut precisa de alguns pixels de fundo fora do retângulo.
+    """
+    if retangulo is not None:
+        x, y, rw, rh = (round(v * escala) for v in retangulo)
+        x, y = min(max(x, 0), w - 1), min(max(y, 0), h - 1)
+        rw, rh = max(1, min(rw, w - x)), max(1, min(rh, h - y))
+        if not (x == 0 and y == 0 and rw == w and rh == h):
+            return x, y, rw, rh
+    mx, my = max(1, round(w * MARGEM)), max(1, round(h * MARGEM))
+    return mx, my, w - 2 * mx, h - 2 * my
+
+
+def _otsu(filtrada: np.ndarray, rect: tuple[int, int, int, int]) -> np.ndarray:
+    """Limiar de Otsu com a polaridade que deixa a borda da imagem majoritariamente como fundo."""
+    cinza = cv2.GaussianBlur(cv2.cvtColor(filtrada, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    _, mascara = cv2.threshold(cinza, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    borda = np.concatenate([mascara[0], mascara[-1], mascara[:, 0], mascara[:, -1]])
+    if np.count_nonzero(borda) > borda.size / 2:
+        mascara = cv2.bitwise_not(mascara)
+    x, y, w, h = rect
+    dentro = np.zeros_like(mascara)
+    dentro[y:y + h, x:x + w] = 255
+    return cv2.bitwise_and(mascara, dentro)
+
+
+def _grabcut(filtrada: np.ndarray, rect: tuple[int, int, int, int]) -> np.ndarray:
+    """GrabCut iniciado pelo retângulo; objeto = pixels marcados como frente certa ou provável."""
+    m = np.zeros(filtrada.shape[:2], np.uint8)
+    fundo, frente = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+    cv2.grabCut(filtrada, m, rect, fundo, frente, 3, cv2.GC_INIT_WITH_RECT)
+    return np.where((m == cv2.GC_FGD) | (m == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+
+
+def segmentar(img_bgr: np.ndarray, retangulo: tuple[int, int, int, int] | None = None,
+              metodo: str = "grabcut") -> Segmentacao:
+    """Localiza o objeto principal. `retangulo` (x, y, w, h) está na resolução original."""
+    if metodo not in METODOS:
+        raise ValueError(f"método desconhecido: {metodo!r} (use {' ou '.join(METODOS)})")
+    inicio = time.perf_counter()
+    img = para_bgr(img_bgr)
+    h0, w0 = img.shape[:2]
+
+    escala = min(1.0, LADO_MAX / max(h0, w0))
+    if escala < 1:
+        img_r = cv2.resize(img, (max(1, round(w0 * escala)), max(1, round(h0 * escala))),
+                           interpolation=cv2.INTER_AREA)
+    else:
+        img_r = img.copy()
+    h, w = img_r.shape[:2]
+    rect = _retangulo_reduzido(retangulo, escala, w, h)
+
+    filtrada = cv2.bilateralFilter(img_r, d=9, sigmaColor=75, sigmaSpace=75)
+    mascara = _grabcut(filtrada, rect) if metodo == "grabcut" else _otsu(filtrada, rect)
+
+    elem = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mascara = cv2.morphologyEx(mascara, cv2.MORPH_OPEN, elem, iterations=2)
+    mascara = cv2.morphologyEx(mascara, cv2.MORPH_CLOSE, elem, iterations=2)
+
+    contornos, _ = cv2.findContours(mascara, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    maior = max(contornos, key=cv2.contourArea, default=None)
+    if maior is not None and cv2.contourArea(maior) < AREA_MIN * w * h:
+        maior = None
+
+    desenho = img_r.copy()
+    contorno = bbox = None
+    if maior is not None:
+        cv2.drawContours(desenho, [maior], -1, (255, 255, 255), 2)
+        contorno = np.round(maior / escala).astype(np.int32)
+        contorno[..., 0] = np.clip(contorno[..., 0], 0, w0 - 1)
+        contorno[..., 1] = np.clip(contorno[..., 1], 0, h0 - 1)
+        bbox = tuple(int(v) for v in cv2.boundingRect(contorno))
+
+    mascara_original = (mascara if escala == 1 else
+                        cv2.resize(mascara, (w0, h0), interpolation=cv2.INTER_NEAREST))
+    etapas = {
+        "original": img_r,
+        "filtrada": filtrada,
+        "mascara": cv2.cvtColor(mascara, cv2.COLOR_GRAY2BGR),
+        "contorno": desenho,
+    }
+    return Segmentacao(mascara_original, contorno, bbox, etapas,
+                       (time.perf_counter() - inicio) * 1000)

@@ -5,7 +5,8 @@ computacional. O projeto usa um classificador YOLO leve (`yolo11n-cls`) exportad
 ONNX e executado com OpenCV (`cv2.dnn`).
 
 O app recebe uma imagem, classifica o que está na região central e mostra a resposta com
-a confiança.
+a confiança. O objeto é destacado na imagem com segmentação clássica (filtro bilateral,
+GrabCut ou Otsu, morfologia e contornos), sem rede neural.
 
 > O modelo separa **orgânico** (restos de comida, cascas, folhas) de **reciclável**
 > (papel, papelão, plástico, vidro e metal). Ele tem uma taxa de acerto em **rejeitos**, como fralda, papel higiênico e guardanapo sujo menor
@@ -19,10 +20,12 @@ Ainda não
 ```
 ccc-recicla.ai/
 ├── src/
-│   └── classificador.py          # pré-processamento + inferência ONNX com cv2.dnn
+│   ├── classificador.py          # pré-processamento + inferência ONNX com cv2.dnn
+│   └── segmentacao.py            # localização do objeto (GrabCut ou Otsu, morfologia, contorno)
 ├── scripts/
 │   ├── interface_teste.py        # janela para escolher uma imagem e ver o resultado
 │   ├── classificar.py            # linha de comando: imagens, pastas ou câmera
+│   ├── testar_segmentacao.py     # mosaico com as etapas da segmentação de cada foto
 │   ├── preparar_classificacao.py # monta o dataset orgânico x reciclável
 │   ├── combinar_datasets.py      # monta o dataset de detecção usado nos recortes
 │   └── preparar_dataset.py       # funções de quase-duplicatas (pHash) usadas pelos outros
@@ -64,6 +67,9 @@ python scripts/interface_teste.py
   teclado) passam pelas outras fotos da mesma pasta.
 - **Usar só o centro** classifica apenas o que está dentro do retângulo; o controle
   deslizante muda o tamanho dele. Funciona melhor com o objeto grande e centralizado.
+- **Destacar objeto** localiza o objeto com `src/segmentacao.py` (GrabCut ou Otsu) e
+  desenha o contorno com a classe e a confiança. É só visual: a classificação não muda.
+- **Mostrar etapas** exibe as etapas da segmentação (original, filtrada, máscara e contorno).
 - Abaixo de 85% de confiança a interface avisa que o modelo não tem certeza.
 
 ### Linha de comando
@@ -73,6 +79,9 @@ python scripts/classificar.py foto.jpg pasta_com_fotos/
 python scripts/classificar.py --centro 0.6 pasta_com_fotos/
 python scripts/classificar.py --camera 0 --centro 0.6                        # webcam; q para sair
 python scripts/classificar.py --camera http://IP_DO_CELULAR:4747/video --centro 0.6   # DroidCam
+
+python scripts/testar_segmentacao.py pasta_com_fotos/                  # mosaicos em outputs/segmentacao/
+python scripts/testar_segmentacao.py pasta_com_fotos/ --metodo otsu --centro 1.0
 ```
 
 ### No código
@@ -123,6 +132,11 @@ O treino exige GPU e o Ultralytics (`pip install ultralytics`), que não fazem p
   recicláveis sobre grama ou com comida dentro, como caixa de ovos com ovos (saem como orgânico).
 
 Detalhes em [`docs/historico/03-classificador-binario.md`](docs/historico/03-classificador-binario.md).
+
+**Segmentação:** nas 86 fotos de fora do treino, o objeto foi localizado em 83 com GrabCut
+(~390 ms por imagem em CPU) e em 83 com Otsu (~4 ms). Recortar a imagem pela segmentação
+antes de classificar não superou a imagem inteira, então ela é usada só para destacar o
+objeto. Detalhes em [`docs/historico/04-segmentacao.md`](docs/historico/04-segmentacao.md).
 
 ## Dados
 
