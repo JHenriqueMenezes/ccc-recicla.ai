@@ -7,6 +7,7 @@ Uso:
     python scripts/app.py --modelo caminho/outro_modelo.onnx
 
 Foto: "Abrir arquivo..."; "<" e ">" (ou as setas) percorrem as outras fotos da mesma pasta.
+"Colar" (ou Ctrl+V) analisa uma imagem copiada, por exemplo no navegador.
 Vídeo: "Abrir arquivo..." também aceita MP4, AVI, MOV, MKV e WEBM, tocados no ritmo original.
 Câmera: "Ligar câmera" classifica o vídeo ao vivo; "Capturar" (ou espaço) congela o quadro atual.
 "Usar só o centro" classifica apenas a região dentro do retângulo.
@@ -27,7 +28,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageGrab, ImageTk
 
 RAIZ = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RAIZ))
@@ -67,10 +68,24 @@ def fonte(tamanho: int) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def icone() -> Image.Image:
+    """Ícone da janela: símbolo de reciclagem branco num círculo verde."""
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((1, 1, 63, 63), fill=CORES["reciclavel"])
+    for nome in ("seguisym.ttf", "DejaVuSans.ttf"):
+        try:
+            d.text((32, 33), "♻", font=ImageFont.truetype(nome, 46), fill="white", anchor="mm")
+            break
+        except OSError:
+            pass
+    return img
+
+
 def retangulo_central(img: np.ndarray, frac: float) -> tuple[int, int, int, int]:
-    """Retângulo (x, y, w, h) da fração central da imagem."""
+    """Retângulo (x, y, w, h) da fração central da imagem (no mínimo 1 x 1 pixel)."""
     h, w = img.shape[:2]
-    ch, cw = int(h * frac), int(w * frac)
+    ch, cw = max(1, int(h * frac)), max(1, int(w * frac))
     return (w - cw) // 2, (h - ch) // 2, cw, ch
 
 
@@ -143,10 +158,15 @@ class App:
         self.seg_nova: tuple[int, Segmentacao] | None = None
         self.seg_geracao = 0
         self.seg_miniaturas: Segmentacao | None = None
+        self.t_quadro: float | None = None
+        self.fps = 0.0
 
         raiz.title("Recicla.ai")
         raiz.configure(padx=12, pady=12)
+        raiz.resizable(False, False)
         raiz.protocol("WM_DELETE_WINDOW", self.fechar)
+        self.icone = ImageTk.PhotoImage(icone())
+        raiz.iconphoto(True, self.icone)
 
         topo = ttk.Frame(raiz)
         topo.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
@@ -157,6 +177,7 @@ class App:
         entrada = ttk.Frame(raiz)
         entrada.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         self.botao(entrada, "Abrir arquivo...", self.escolher).pack(side="left")
+        self.botao(entrada, "Colar (Ctrl+V)", self.colar).pack(side="left", padx=(4, 0))
         self.botao(entrada, "<", lambda: self.navegar(-1), width=3).pack(side="left", padx=(8, 0))
         self.botao(entrada, ">", lambda: self.navegar(1), width=3).pack(side="left")
         ttk.Separator(entrada, orient="vertical").pack(side="left", fill="y", padx=12)
@@ -253,6 +274,8 @@ class App:
         raiz.bind("<Left>", self.tecla(lambda: self.navegar(-1)))
         raiz.bind("<Right>", self.tecla(lambda: self.navegar(1)))
         raiz.bind("<space>", self.tecla(self.capturar))
+        raiz.bind("<Control-v>", self.tecla(self.colar))
+        raiz.bind("<Control-V>", self.tecla(self.colar))
         self.mostrar_vazio()
         self.atualizar()
 
@@ -279,15 +302,39 @@ class App:
                        ("Vídeos", " ".join(f"*{e}" for e in sorted(EXT_VIDEO))),
                        ("Todos os arquivos", "*.*")])
         if caminho:
-            self.desligar_camera()
-            p = Path(caminho)
-            if p.suffix.lower() in EXT_VIDEO:
-                self.fonte_camera.set(str(p))
-                self.alternar_camera()
+            self.abrir(Path(caminho))
+
+    def abrir(self, p: Path) -> None:
+        """Abre um vídeo (como a câmera) ou uma foto (e lista as outras fotos da pasta)."""
+        self.desligar_camera()
+        if p.suffix.lower() in EXT_VIDEO:
+            self.fonte_camera.set(str(p))
+            self.alternar_camera()
+            return
+        self.arquivos = sorted(f for f in p.parent.iterdir() if f.suffix.lower() in EXT)
+        self.indice = self.arquivos.index(p) if p in self.arquivos else 0
+        self.carregar(p)
+
+    def colar(self) -> None:
+        """Cola uma imagem copiada (no navegador, num print de tela) ou um arquivo copiado na pasta."""
+        try:
+            conteudo = ImageGrab.grabclipboard()
+        except (OSError, NotImplementedError):
+            conteudo = None
+        if isinstance(conteudo, list):
+            arquivos = [Path(c) for c in conteudo if Path(c).suffix.lower() in EXT | EXT_VIDEO]
+            if arquivos:
+                self.abrir(arquivos[0])
                 return
-            self.arquivos = sorted(f for f in p.parent.iterdir() if f.suffix.lower() in EXT)
-            self.indice = self.arquivos.index(p) if p in self.arquivos else 0
-            self.carregar(p)
+        elif isinstance(conteudo, Image.Image):
+            self.desligar_camera()
+            self.img = cv2.cvtColor(np.asarray(conteudo.convert("RGB")), cv2.COLOR_RGB2BGR)
+            self.arquivos, self.indice = [], -1
+            self.nome_arquivo.config(text=f"Imagem colada  ·  {conteudo.width} x {conteudo.height}")
+            self.atualizar()
+            return
+        messagebox.showinfo("Recicla.ai", "Não há imagem na área de transferência.\n\nNo navegador, "
+                            "clique com o botão direito numa imagem e escolha \"Copiar imagem\".")
 
     def navegar(self, passo: int) -> None:
         if self.arquivos:
@@ -301,7 +348,7 @@ class App:
             return
         self.img = img
         pos = f"  ({self.indice + 1}/{len(self.arquivos)})" if self.arquivos else ""
-        self.nome_arquivo.config(text=f"{caminho.name}{pos}")
+        self.nome_arquivo.config(text=f"{caminho.name}{pos}  ·  {img.shape[1]} x {img.shape[0]}")
         self.atualizar()
 
     def alternar_camera(self) -> None:
@@ -326,8 +373,9 @@ class App:
         self.raiz.focus_set()
         self.arquivos, self.indice = [], -1
         self.seg, self.media, self.ultimo_quadro = None, None, 0
+        self.t_quadro, self.fps = None, 0.0
         self.seg_geracao += 1
-        self.botao_camera.config(text="Desligar câmera")
+        self.botao_camera.config(text="Parar vídeo" if self.camera.arquivo else "Desligar câmera")
         self.botao_capturar.state(["!disabled"])
         self.nome_arquivo.config(text=f"{Path(fonte_video).name} (vídeo)" if self.camera.arquivo
                                  else f"Câmera {fonte_video} (ao vivo)")
@@ -390,6 +438,22 @@ class App:
         self.frac_txt.config(text=f"{frac:.0%}" if self.usar_centro.get() else "")
         if self.img is None or (self.camera is not None and not ao_vivo):
             return  # com a câmera ligada, o próximo quadro já usa as opções novas
+        try:
+            self.analisar(frac, ao_vivo)
+        except Exception as e:  # entrada inesperada: avisa em vez de deixar a tela pela metade
+            if ao_vivo:
+                self.nome_arquivo.config(text=f"Erro ao analisar o quadro: {e}")
+            else:
+                messagebox.showerror("Recicla.ai", f"Não consegui analisar esta imagem:\n{e}")
+
+    def analisar(self, frac: float, ao_vivo: bool) -> None:
+        """Classifica, segmenta e atualiza a tela com a imagem atual."""
+        if ao_vivo:
+            agora = time.perf_counter()
+            if self.t_quadro is not None:
+                inst = 1 / max(agora - self.t_quadro, 1e-3)
+                self.fps = inst if self.fps == 0 else 0.9 * self.fps + 0.1 * inst
+            self.t_quadro = agora
 
         t0 = time.perf_counter()
         entrada = recorte_central(self.img, frac) if self.usar_centro.get() else self.img
@@ -415,10 +479,12 @@ class App:
         for w in (self.cartao, self.resultado, self.confianca):
             w.config(bg=cor)
         self.resultado.config(text=ROTULOS.get(nome, nome))
-        self.confianca.config(text=f"Confiança: {conf:.0%}" + ("" if conf >= LIMIAR_CONFIANCA else " (baixa)"))
-        self.aviso.config(text="" if conf >= LIMIAR_CONFIANCA else
+        baixa = round(conf, 2) < LIMIAR_CONFIANCA  # pelo valor exibido: "85% (baixa)" confundiria
+        self.confianca.config(text=f"Confiança: {conf:.0%}" + (" (baixa)" if baixa else ""))
+        self.aviso.config(text="" if not baixa else
                           "Confiança baixa: o modelo não tem certeza. Tente aproximar o objeto "
-                          "ou deixá-lo dentro do retângulo.")
+                          "ou deixá-lo dentro do retângulo. Rejeitos (papel higiênico, fralda, "
+                          "guardanapo sujo) não são recicláveis: vão no lixo comum.")
         self.descarte.config(text=DESCARTE.get(nome, "—"))
         for n, p in zip(self.clf.nomes, probs):
             c, v = self.barras[n]
@@ -430,6 +496,8 @@ class App:
         tempos = f"Classificação: {t_clf:.1f} ms"
         if self.seg is not None:
             tempos = f"Segmentação: {self.seg.tempo_ms:.1f} ms\n{tempos}"
+        if ao_vivo and self.fps:
+            tempos += f"\nVídeo: {self.fps:.0f} quadros/s"
         self.tempos.config(text=tempos)
         self.mostrar(frac)
         self.mostrar_miniaturas()
@@ -459,7 +527,7 @@ class App:
     def mostrar_vazio(self) -> None:
         imagem = Image.new("RGB", VISOR, "#222222")
         d = ImageDraw.Draw(imagem)
-        texto = "Abra uma imagem ou ligue a câmera"
+        texto = "Abra um arquivo, cole uma imagem (Ctrl+V) ou ligue a câmera"
         esq, topo, dir_, base = d.textbbox((0, 0), texto, font=self.fonte)
         d.text(((VISOR[0] - dir_ - esq) / 2, (VISOR[1] - base - topo) / 2), texto,
                font=self.fonte, fill=(150, 150, 150))
@@ -532,9 +600,12 @@ def main() -> None:
     p.add_argument("--modelo", default=str(RAIZ / "models" / "binario.onnx"))
     p.add_argument("--camera", help="Liga a câmera ao abrir: índice (0, 1...) ou URL do vídeo (ex.: DroidCam)")
     a = p.parse_args()
-    if not Path(a.modelo).exists():
-        sys.exit(f"modelo não encontrado: {a.modelo}\nCopie o binario.onnx para a pasta models/.")
     raiz = tk.Tk()
+    if not Path(a.modelo).exists():
+        raiz.withdraw()
+        msg = f"Modelo não encontrado:\n{a.modelo}\n\nBaixe o binario.onnx e coloque na pasta models/ (veja o README)."
+        messagebox.showerror("Recicla.ai", msg)
+        sys.exit(msg)
     app = App(raiz, a.modelo, a.camera or "0")
     if a.camera is not None:
         raiz.after(100, app.alternar_camera)
