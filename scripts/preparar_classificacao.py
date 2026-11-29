@@ -1,17 +1,20 @@
-"""Monta um dataset de CLASSIFICAÇÃO (formato Ultralytics) para o Recicla.ai.
+"""Monta o dataset de CLASSIFICAÇÃO orgânico x reciclável (formato Ultralytics) do Recicla.ai.
 
-Fontes (todas opcionais, menos --gd):
+Fontes:
     1. --gd: Garbage Dataset (GD), espelho maronnello/waste-garbage-management-dataset no
        Hugging Face (MIT): uma pasta por classe.
-         biological=organico, paper+cardboard=papel, plastic=plastico, glass=vidro, metal=metal
+         biological -> organico; paper, cardboard, plastic, glass, metal -> reciclavel
          (battery, clothes, shoes e trash são ignoradas.)
     2. --realwaste: RealWaste (UCI, CC BY 4.0), espelho shahzaibvohra/realwaste no Hugging Face:
        arquivos "<Classe>_<n>.jpg" numa pasta só.
-         Food Organics+Vegetation=organico, Paper+Cardboard=papel, Plastic=plastico,
-         Glass=vidro, Metal=metal (Miscellaneous Trash e Textile Trash são ignoradas.)
-    3. --nada: pasta com cenas sem resíduo (ex.: cômodos do MIT Indoor-67) -> classe "nada".
-    4. --deteccao: recortes das caixas de um dataset de DETECÇÃO já preparado (ex.:
-       combinado-v1), com margem em volta. Cada recorte fica no mesmo split da imagem de origem.
+         Food Organics, Vegetation -> organico; Paper, Cardboard, Plastic, Glass, Metal -> reciclavel
+         (Miscellaneous Trash e Textile Trash são ignoradas.)
+    3. --mendeley: Waste Classification Dataset (Mendeley Data, CC BY 4.0,
+       DOI 10.17632/n3gtgm9jxj.3): pastas organic/ e recyclable/.
+    4. --deteccao: recortes das caixas de um dataset de DETECÇÃO com as classes
+       papel, plastico, vidro, metal, organico (ex.: combinado-v1, gerado por
+       scripts/combinar_datasets.py), com margem em volta. Cada recorte fica no mesmo split
+       da imagem de origem.
 
 Passos das fontes 1 a 3 (juntas):
     - remove quase duplicadas (pHash DCT de 64 bits, Hamming <= 6, incluindo giros e
@@ -20,12 +23,13 @@ Passos das fontes 1 a 3 (juntas):
     - divide 80/10/10 por classe, com semente fixa.
 Por fim, --max-treino limita o número de imagens de treino por classe (sorteio fixo).
 
-Saída: <output>/{train,val,test}/<classe>/<fonte>_<nome>.jpg
+Saída: <output>/{train,val,test}/{organico,reciclavel}/<fonte>_<nome>.jpg
 
-Uso:
+Uso (gera o dataset do modelo models/binario.onnx):
     python scripts/preparar_classificacao.py --gd caminho/gd-hf --realwaste caminho/realwaste-hf \
-        --nada caminho/indoor-hf/data --deteccao caminho/combinado-v1 \
-        --excluir caminho/fotos-internet/candidatas --output caminho/cls-v2
+        --mendeley caminho/mendeley-waste/extraido --deteccao caminho/combinado-v1 \
+        --excluir caminho/fotos-internet/candidatas caminho/fotos-internet/teste2/candidatas \
+        --max-treino 12000 --output caminho/cls-bin-b
 """
 
 from __future__ import annotations
@@ -43,16 +47,19 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from preparar_dataset import HAMMING_MAX, agrupar_duplicatas, hashes_phash  # noqa: E402
 
-NOMES = ["papel", "plastico", "vidro", "metal", "organico"]
-CLASSES = NOMES + ["nada"]
+CLASSES = ["organico", "reciclavel"]
+CLASSES_DETECCAO = ["reciclavel", "reciclavel", "reciclavel", "reciclavel", "organico"]
+"""Classes do dataset de detecção (papel, plastico, vidro, metal, organico) já agrupadas."""
+# A ordem importa: entre quase-duplicatas, fica a imagem que aparece primeiro.
 MAPA_GD = {
-    "paper": "papel", "cardboard": "papel", "plastic": "plastico",
-    "glass": "vidro", "metal": "metal", "biological": "organico",
+    "paper": "reciclavel", "cardboard": "reciclavel", "plastic": "reciclavel",
+    "glass": "reciclavel", "metal": "reciclavel", "biological": "organico",
 }
 MAPA_RW = {
-    "Paper": "papel", "Cardboard": "papel", "Plastic": "plastico", "Glass": "vidro",
-    "Metal": "metal", "Food Organics": "organico", "Vegetation": "organico",
+    "Food Organics": "organico", "Vegetation": "organico", "Paper": "reciclavel",
+    "Cardboard": "reciclavel", "Plastic": "reciclavel", "Glass": "reciclavel", "Metal": "reciclavel",
 }
+MAPA_MENDELEY = {"organic": "organico", "recyclable": "reciclavel"}
 SPLITS_DET = {"train": "train", "valid": "val", "test": "test"}
 EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
@@ -61,12 +68,12 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--gd", type=Path, required=True, help="Pasta do Garbage Dataset (uma subpasta por classe)")
     p.add_argument("--realwaste", type=Path, help="Pasta do RealWaste (arquivos <Classe>_<n>.jpg)")
-    p.add_argument("--nada", type=Path, help="Pasta com cenas sem resíduo (classe 'nada')")
-    p.add_argument("--max-treino", type=int, default=0, help="Máximo de imagens de treino por classe (0 = sem limite)")
-    p.add_argument("--deteccao", type=Path, help="Dataset de detecção YOLO já com as 5 classes do Recicla.ai")
+    p.add_argument("--mendeley", type=Path, help="Pasta extraída do Waste Classification Dataset (Mendeley)")
+    p.add_argument("--deteccao", type=Path, help="Dataset de detecção YOLO com as 5 classes do Recicla.ai")
     p.add_argument("--excluir", type=Path, nargs="*", default=[], help="Pastas de imagens de teste a manter fora")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--max-treino", type=int, default=0, help="Máximo de imagens de treino por classe (0 = sem limite)")
     p.add_argument("--margem", type=float, default=0.15, help="Margem do recorte, fração do lado da caixa")
     p.add_argument("--min-lado", type=int, default=48, help="Descarta recortes menores que isso (px)")
     p.add_argument("--max-recortes", type=int, default=3, help="Máximo de recortes por imagem (os maiores)")
@@ -101,14 +108,15 @@ def coletar_web(args, stats: Counter) -> list[tuple[Path, str, str]]:
             if origem in MAPA_RW:
                 stats[f"rw: {origem} -> {MAPA_RW[origem]}"] += 1
                 itens.append((f, MAPA_RW[origem], "rw"))
-    if args.nada:
-        fs = listar(args.nada)
-        stats["nada: cenas"] = len(fs)
-        itens += [(f, "nada", "in") for f in fs]
+    if args.mendeley:
+        for pasta, classe in MAPA_MENDELEY.items():
+            fs = [f for d in args.mendeley.rglob(pasta) if d.is_dir() for f in listar(d)]
+            stats[f"md: {pasta} -> {classe}"] = len(fs)
+            itens += [(f, classe, "md") for f in fs]
     return itens
 
 
-def preparar_gd(args, stats: Counter) -> dict[str, list[tuple[Path, str, str]]]:
+def dividir_web(args, stats: Counter) -> dict[str, list[tuple[Path, str, str]]]:
     itens = coletar_web(args, stats)
     print(f"[web] {len(itens)} imagens nas classes usadas")
 
@@ -128,13 +136,13 @@ def preparar_gd(args, stats: Counter) -> dict[str, list[tuple[Path, str, str]]]:
             h = hashes_phash(f)
             if h is not None:
                 excl.append(h)
-    n_gd = len(validos)
+    n_web = len(validos)
     todos = np.stack(hashes + excl)
     raizes = agrupar_duplicatas(todos, HAMMING_MAX)
 
-    raizes_teste = {raizes[i] for i in range(n_gd, len(todos))}
+    raizes_teste = {raizes[i] for i in range(n_web, len(todos))}
     grupos: dict[int, list[int]] = defaultdict(list)
-    for i in range(n_gd):
+    for i in range(n_web):
         if raizes[i] in raizes_teste:
             stats[f"{validos[i][2]}: parecida com imagem de --excluir"] += 1
             continue
@@ -167,7 +175,7 @@ def preparar_gd(args, stats: Counter) -> dict[str, list[tuple[Path, str, str]]]:
 
 
 def recortes_deteccao(args, stats: Counter):
-    """Gera (split, classe, nome, recorte) a partir do dataset de detecção."""
+    """Gera (split, classe, nome, arquivo, caixa) a partir do dataset de detecção."""
     for split_det, split in SPLITS_DET.items():
         pasta_img = args.deteccao / split_det / "images"
         pasta_lbl = args.deteccao / split_det / "labels"
@@ -200,7 +208,7 @@ def recortes_deteccao(args, stats: Counter):
                 if min(x1 - x0, y1 - y0) < args.min_lado:
                     stats["recorte: menor que --min-lado"] += 1
                     continue
-                yield split, NOMES[c], f"{f.stem}_{k}", f, (x0, y0, x1, y1)
+                yield split, CLASSES_DETECCAO[c], f"{f.stem}_{k}", f, (x0, y0, x1, y1)
             stats["recorte: além de --max-recortes"] += max(0, len(caixas) - args.max_recortes)
 
 
@@ -211,7 +219,7 @@ def main() -> None:
     stats: Counter = Counter()
     contagem: Counter = Counter()
 
-    divisao = preparar_gd(args, stats)
+    divisao = dividir_web(args, stats)
     # (split, classe, fonte, arquivo, caixa de recorte ou None, nome de saída)
     saida: list[tuple[str, str, str, Path, tuple[int, int, int, int] | None, str]] = []
     for split, lista in divisao.items():
@@ -258,9 +266,8 @@ def main() -> None:
     rot = "/".join(fontes)
     print(f"\n{'classe':10s} " + " ".join(f"{s + ' ' + rot:>26s}" for s in ("train", "val", "test")))
     for c in CLASSES:
-        if any(contagem[(s, c, fo)] for s in ("train", "val", "test") for fo in fontes):
-            print(f"{c:10s} " + " ".join(
-                f"{'/'.join(str(contagem[(s, c, fo)]) for fo in fontes):>26s}" for s in ("train", "val", "test")))
+        print(f"{c:10s} " + " ".join(
+            f"{'/'.join(str(contagem[(s, c, fo)]) for fo in fontes):>26s}" for s in ("train", "val", "test")))
     total = {s: sum(v for (sp, _, _), v in contagem.items() if sp == s) for s in ("train", "val", "test")}
     print(f"{'total':10s} " + " ".join(f"{total[s]:>26d}" for s in ("train", "val", "test")))
 

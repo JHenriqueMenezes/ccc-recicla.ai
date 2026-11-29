@@ -1,9 +1,10 @@
-"""Classifica o material de imagens com models/cls.onnx (cv2.dnn, CPU).
+"""Classifica imagens como orgânico ou reciclável com models/binario.onnx (cv2.dnn, CPU).
 
 Uso:
     python scripts/classificar.py foto.jpg outra.png pasta_com_fotos/
     python scripts/classificar.py --centro 0.6 pasta/     # usa só a região central (60%)
     python scripts/classificar.py --camera 0              # webcam; tecla q para sair
+    python scripts/classificar.py --camera http://192.168.0.10:4747/video   # DroidCam via Wi-Fi
 """
 
 from __future__ import annotations
@@ -33,14 +34,16 @@ def centro(img: np.ndarray, frac: float) -> np.ndarray:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("entradas", nargs="*", type=Path)
-    p.add_argument("--modelo", default=str(Path(__file__).resolve().parents[1] / "models" / "cls.onnx"))
+    p.add_argument("--modelo", default=str(Path(__file__).resolve().parents[1] / "models" / "binario.onnx"))
     p.add_argument("--centro", type=float, default=1.0, help="Fração central da imagem a classificar (0-1)")
-    p.add_argument("--camera", type=int, help="Índice da câmera para classificar ao vivo")
+    p.add_argument("--camera", help="Índice da câmera (0, 1...) ou URL de vídeo (ex.: DroidCam) para classificar ao vivo")
     a = p.parse_args()
     clf = Classificador(a.modelo)
 
     if a.camera is not None:
-        cap = cv2.VideoCapture(a.camera)
+        cap = cv2.VideoCapture(int(a.camera) if a.camera.isdigit() else a.camera)
+        if not cap.isOpened():
+            sys.exit(f"não consegui abrir a câmera {a.camera!r}")
         while True:
             ok, frame = cap.read()
             if not ok:

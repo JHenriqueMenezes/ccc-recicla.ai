@@ -1,13 +1,14 @@
 # Recicla.ai
 
-Detecção de resíduos recicláveis com visão computacional. O projeto usa modelos
-YOLO leves (nano) exportados para ONNX e executados com OpenCV (`cv2.dnn`), com
-foco em rodar bem em CPU, sem depender de GPU.
+Classificação de resíduos domésticos em **orgânico** ou **reciclável** com visão
+computacional. O projeto usa um classificador YOLO leve (`yolo11n-cls`) exportado para
+ONNX e executado com OpenCV (`cv2.dnn`).
 
-O app detecta os materiais presentes na imagem, indica se cada um é reciclável e
-destaca cada item com a cor da coleta seletiva correspondente, conforme a
-[Resolução CONAMA nº 275/2001](https://conama.mma.gov.br/) (por exemplo: azul
-para papel, vermelho para plástico, verde para vidro e amarelo para metal).
+O app recebe uma imagem, classifica o que está na região central e mostra a resposta com
+a confiança.
+
+> O modelo separa **orgânico** (restos de comida, cascas, folhas) de **reciclável**
+> (papel, papelão, plástico, vidro e metal). Ele tem uma taxa de acerto em **rejeitos**, como fralda, papel higiênico e guardanapo sujo menor
 
 ## 🎥 Vídeo de demonstração
 
@@ -17,9 +18,16 @@ Ainda não
 
 ```
 ccc-recicla.ai/
-├── src/          # Código-fonte do projeto
-├── scripts/      # Scripts utilitários (treino, exportação, etc.)
-├── models/       # Pesos dos modelos (.pt / .onnx) — não versionados
+├── src/
+│   └── classificador.py          # pré-processamento + inferência ONNX com cv2.dnn
+├── scripts/
+│   ├── interface_teste.py        # janela para escolher uma imagem e ver o resultado
+│   ├── classificar.py            # linha de comando: imagens, pastas ou câmera
+│   ├── preparar_classificacao.py # monta o dataset orgânico x reciclável
+│   ├── combinar_datasets.py      # monta o dataset de detecção usado nos recortes
+│   └── preparar_dataset.py       # funções de quase-duplicatas (pHash) usadas pelos outros
+├── docs/historico/               # registro dos treinos
+├── models/                       # pesos (.onnx) — não versionados
 ├── requirements.txt
 └── README.md
 ```
@@ -41,13 +49,96 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## Obtendo o modelo ONNX
+O modelo fica em `models/binario.onnx` (5,9 MB). Ele não é versionado no Git; veja
+[Treinando o modelo](#treinando-o-modelo) para gerá-lo.
 
-Os pesos não ficam no Git. Para gerar um YOLO nano pré-treinado em ONNX, instale
-o Ultralytics (só é necessário para a exportação) e exporte:
+## Uso
+
+### Interface de teste
 
 ```bash
-pip install ultralytics
-yolo export model=yolo11n.pt format=onnx imgsz=640 opset=12
-move yolo11n.onnx models\   # Windows  (Linux/macOS: mv yolo11n.onnx models/)
+python scripts/interface_teste.py
 ```
+
+- **Escolher imagem...** abre uma foto (JPG, PNG, BMP ou WEBP). `<` e `>` (ou as setas do
+  teclado) passam pelas outras fotos da mesma pasta.
+- **Usar só o centro** classifica apenas o que está dentro do retângulo; o controle
+  deslizante muda o tamanho dele. Funciona melhor com o objeto grande e centralizado.
+- Abaixo de 85% de confiança a interface avisa que o modelo não tem certeza.
+
+### Linha de comando
+
+```bash
+python scripts/classificar.py foto.jpg pasta_com_fotos/
+python scripts/classificar.py --centro 0.6 pasta_com_fotos/
+python scripts/classificar.py --camera 0 --centro 0.6                        # webcam; q para sair
+python scripts/classificar.py --camera http://IP_DO_CELULAR:4747/video --centro 0.6   # DroidCam
+```
+
+### No código
+
+```python
+import cv2
+from src.classificador import Classificador
+
+clf = Classificador("models/binario.onnx")
+classe, confianca = clf.classificar(cv2.imread("foto.jpg"))   # ("organico" | "reciclavel", 0.0-1.0)
+```
+
+## Treinando o modelo
+
+O treino exige GPU e o Ultralytics (`pip install ultralytics`), que não fazem parte do
+`requirements.txt` porque o app só precisa do OpenCV.
+
+1. **Baixe as fontes** (detalhes e licenças em [Dados](#dados)): Garbage Dataset e
+   RealWaste (Hugging Face), Waste Classification Dataset (Mendeley) e o dataset de
+   detecção `combinado-v1` (gerado por `scripts/combinar_datasets.py`, ver
+   `docs/historico/02-segundo-treino.md`).
+2. **Monte o dataset:**
+   ```bash
+   python scripts/preparar_classificacao.py --gd <gd-hf> --realwaste <realwaste-hf> \
+       --mendeley <mendeley-waste/extraido> --deteccao <combinado-v1> \
+       --excluir <fotos de teste> --max-treino 12000 --output <cls-bin-b>
+   ```
+   O script junta as fontes, remove quase-duplicatas e imagens parecidas com as de teste,
+   e divide 80/10/10 com semente fixa.
+3. **Treine e exporte:**
+   ```bash
+   yolo classify train data=<cls-bin-b> model=yolo11n-cls.pt imgsz=224 epochs=40 patience=10 batch=128 device=0
+   yolo export model=<runs/.../best.pt> format=onnx imgsz=224 opset=12
+   ```
+   Copie o `best.onnx` para `models/binario.onnx`.
+
+## Resultados
+
+| Teste | Acerto | Orgânico | Reciclável |
+|---|---|---|---|
+| Split de teste do dataset (4.547 imagens) | 96,9% | — | — |
+| Fotos de fora do treino (86: internet, papel e fotos próprias) | 90% | 7/11 | 70/75 |
+| Só imagens do Mendeley (2.289) | 95% | 96% | 94% |
+
+- Inferência em CPU (OpenCV 5.0, `cv2.dnn`): ~2,3 ms por imagem.
+- O teste com fotos de fora tem só 11 orgânicos; esse número ainda é pouco confiável.
+- Pontos fracos observados: casca de banana sobre fundo liso (sai como reciclável) e
+  recicláveis sobre grama ou com comida dentro, como caixa de ovos com ovos (saem como orgânico).
+
+Detalhes em [`docs/historico/03-classificador-binario.md`](docs/historico/03-classificador-binario.md).
+
+## Dados
+
+| Dataset | Uso | Licença |
+|---|---|---|
+| [Waste Classification Dataset](https://data.mendeley.com/datasets/n3gtgm9jxj/3) (Mendeley Data) | orgânico e reciclável | CC BY 4.0 |
+| [Garbage Dataset](https://www.kaggle.com/datasets/sumn2u/garbage-classification-v2) (Kaggle, Suman Kunwar), baixado de uma [cópia no Hugging Face](https://huggingface.co/datasets/maronnello/waste-garbage-management-dataset) | biological, paper, cardboard, plastic, glass, metal | MIT |
+| [RealWaste](https://archive.ics.uci.edu/dataset/908/realwaste), baixado de uma [cópia no Hugging Face](https://huggingface.co/datasets/shahzaibvohra/realwaste) | Food Organics, Vegetation, Paper, Cardboard, Plastic, Glass, Metal | CC BY 4.0 |
+| [Recyclable Waste Detection](https://universe.roboflow.com/recycle/recyclable-waste-detection) (Roboflow) | recortes dos objetos (via `combinado-v1`) | CC BY 4.0 |
+| [Garbage Classification 3](https://universe.roboflow.com/material-identification/garbage-classification-3) (Roboflow) | recortes dos objetos (via `combinado-v1`) | CC BY 4.0 |
+
+Citações:
+- Waste Classification Dataset (exigida pela licença): Nnamoko, N., Barrowclough, J. e
+  Procter, J. (2022). *Solid Waste Image Classification Using Deep Convolutional Neural
+  Network*. Infrastructures, 7(4), 47.
+  [doi:10.3390/infrastructures7040047](https://doi.org/10.3390/infrastructures7040047).
+  Dataset: [doi:10.17632/n3gtgm9jxj.3](https://doi.org/10.17632/n3gtgm9jxj.3).
+- Garbage Dataset (pedida pelo autor): Kunwar, S. (2023). *Garbage Dataset*. Kaggle.
+  [doi:10.34740/KAGGLE/DS/2814684](https://doi.org/10.34740/KAGGLE/DS/2814684).
