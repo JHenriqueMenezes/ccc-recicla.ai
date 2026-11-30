@@ -13,7 +13,8 @@ segmentação clássica (filtro bilateral, GrabCut ou Otsu, morfologia e contorn
 
 > O classificador separa **orgânico** (restos de comida, cascas, folhas) de **reciclável**
 > (papel, papelão, plástico, vidro e metal). **Rejeitos** (fralda, papel higiênico, papel-toalha,
-> curativo) vão no lixo comum: o detector reconhece esses quatro; outros rejeitos, como
+> curativo) vão no lixo comum: o classificador geral reconhece esses quatro quando o objeto está
+> sozinho na foto; numa cena com vários objetos o detector não os acha, e outros rejeitos, como
 > guardanapo sujo, o app não reconhece.
 
 Trabalho prático de **CCC309 – Processamento de Imagens e Visão Computacional** (UPF, 2026/2),
@@ -74,11 +75,19 @@ São três etapas sobre a mesma imagem:
    "Não identificado", só com a categoria. Se a área inteira tem 90% ou mais de uma classe que
    nenhum item detectado representa, entra o item **"Objeto principal"**. Com a câmera, as
    probabilidades são uma média dos últimos quadros, para não piscar.
-3. **Segmentação (processamento de imagens clássico):** dentro da caixa de cada item, o filtro
-   bilateral suaviza texturas sem borrar as bordas; o GrabCut (modelos de cor e corte em grafo),
-   iniciado pela caixa do detector, ou o limiar de Otsu separa o objeto do fundo; a abertura e o
-   fechamento morfológicos limpam a máscara; e o maior contorno externo dá a forma do objeto,
-   desenhada com a cor da classe.
+3. **Segmentação (processamento de imagens clássico):** dentro da caixa de cada item, se a
+   imagem estiver escura, o CLAHE realça o contraste no canal L; o filtro bilateral suaviza
+   texturas sem borrar as bordas; o GrabCut (modelos de cor e corte em grafo), iniciado pela
+   caixa do detector, ou o limiar de Otsu separa o objeto do fundo; a abertura e o fechamento
+   morfológicos limpam a máscara; e o maior contorno externo dá a forma do objeto, desenhada com
+   a cor da classe. Do contorno saem as **medidas do objeto** (área, perímetro, circularidade,
+   solidez pelo casco convexo, proporção e inclinação pelo retângulo mínimo) e, da máscara, as
+   cores dominantes por k-means. A variância do Laplaciano e o brilho médio dizem se a foto está
+   tremida ou escura.
+
+Além disso, o **Laboratório de PDI** (Ctrl+L) aplica 33 técnicas clássicas, com parâmetros
+ajustáveis e histograma, à imagem atual ou à câmera ao vivo (ver [Uso](#app) e
+[histórico 08](docs/historico/08-laboratorio-e-medidas.md)).
 
 A segmentação é só visual: recortar a imagem por ela antes de classificar não melhorou o acerto
 (ver [histórico 04](docs/historico/04-segmentacao.md)). Detalhes da detecção de vários itens em
@@ -90,9 +99,9 @@ A segmentação é só visual: recortar a imagem por ela antes de classificar n�
 | Requisito | Como o projeto atende |
 |---|---|
 | OpenCV com deep learning | Três redes executadas com `cv2.dnn`: o classificador YOLO11n-cls treinado pela equipe, o detector YOLOv8s (Open Images V7, 601 classes) para vários itens e o classificador geral YOLO11s-cls (ImageNet, 1000 classes) como segunda opinião |
-| Interface gráfica | [`scripts/app.py`](scripts/app.py) (Tkinter com tema Sun Valley, escuro ou claro): foto, vídeo, câmera ao vivo e imagem colada; painel com itens, lixeiras da coleta seletiva, a opinião de cada classificador e desempenho; dicas em cada controle; salva o resultado; cabe em telas de projetor |
+| Interface gráfica | [`scripts/app.py`](scripts/app.py) (Tkinter com tema Sun Valley, escuro ou claro): foto, vídeo, câmera ao vivo e imagem colada; painel com itens, lixeiras da coleta seletiva, a opinião de cada classificador, medidas do objeto e gráfico de desempenho; destaque do item clicado; avisos de foto tremida ou escura; Laboratório de PDI interativo; dicas em cada controle; salva o resultado; cabe em telas de projetor |
 | Aplicabilidade prática | Diz se cada resíduo é orgânico, reciclável ou rejeito e onde descartar (cores da Resolução CONAMA 275/2001); com itens misturados, avisa para separar |
-| Filtros e segmentação | Filtro bilateral, filtro gaussiano, limiar de Otsu, GrabCut, morfologia e contornos; "Mostrar etapas" exibe cada etapa |
+| Filtros e segmentação | Na análise: CLAHE, filtro bilateral, filtro gaussiano, Canny, limiar de Otsu, GrabCut, abertura e fechamento, contornos, casco convexo, retângulo mínimo, k-means de cores e variância do Laplaciano; "Mostrar etapas" exibe as 8 etapas. No Laboratório de PDI: 33 técnicas com parâmetros (gaussiano, mediana, bilateral, equalização, CLAHE, gama, unsharp mask, Sobel, Laplaciano, Canny, espectro de Fourier, passa-baixa e passa-alta na frequência, limiar fixo, Otsu e adaptativo, k-means, canais HSV/LAB/YCrCb, faixa HSV, erosão, dilatação, abertura, fechamento, gradiente morfológico, contornos, transformada de distância, watershed, cantos de Shi-Tomasi e Harris, ORB, Hough para círculos e retas, fluxo óptico de Lucas-Kanade), ruído na entrada, pipeline de técnicas encadeadas e histograma |
 | Arquivos diferentes dos testados | Fotos JPG, PNG, BMP, WEBP e TIFF de qualquer tamanho (inclusive em tons de cinza, com transparência ou 16 bits), vídeos MP4, AVI, MOV, MKV e WEBM, webcam, celular (DroidCam) e área de transferência |
 | Vídeo demonstrativo | [Vídeo de demonstração](#-vídeo-de-demonstração) |
 
@@ -104,7 +113,8 @@ ccc-recicla.ai/
 │   ├── classificador.py          # orgânico x reciclável: pré-processamento + inferência ONNX com cv2.dnn
 │   ├── detector.py               # vários itens: detector YOLOv8s (Open Images V7) + classificadores nos recortes
 │   ├── geral.py                  # segunda opinião: classificador geral YOLO11s-cls (ImageNet)
-│   └── segmentacao.py            # contorno do objeto (GrabCut ou Otsu, morfologia, contorno)
+│   ├── filtros.py                # técnicas do Laboratório de PDI, nitidez, brilho, CLAHE, cores dominantes
+│   └── segmentacao.py            # contorno e medidas do objeto (CLAHE, GrabCut ou Otsu, morfologia)
 ├── scripts/
 │   ├── app.py                    # app com interface gráfica: foto, vídeo ou câmera ao vivo
 │   ├── classificar.py            # linha de comando: imagens, pastas ou câmera
@@ -169,7 +179,7 @@ canto superior direito troca para o tema claro. O painel à direita mostra o res
 encontrados, as lixeiras da coleta seletiva que servem para o resultado (acesas), as
 probabilidades do classificador da equipe com a opinião do classificador geral logo abaixo, e o
 tempo de cada etapa. Parar o mouse sobre qualquer controle mostra uma dica do
-que ele faz, e a barra de status lista os atalhos (Ctrl+V, Ctrl+S, espaço, setas). Em telas
+que ele faz, e a barra de status lista os atalhos (Ctrl+V, Ctrl+S, Ctrl+L, espaço, setas). Em telas
 pequenas (projetor em 1280 × 720 ou 1024 × 768), o painel ganha barra de rolagem e o cabeçalho
 esconde o subtítulo, para todos os controles continuarem visíveis.
 
@@ -183,7 +193,8 @@ esconde o subtítulo, para todos os controles continuarem visíveis.
   últimos quadros e o contorno é atualizado a cada segmentação terminada (com GrabCut,
   algumas vezes por segundo; com Otsu, quase todo quadro). O painel mostra os quadros por
   segundo e o tempo de cada etapa.
-- **Capturar** (ou espaço) congela o quadro atual da câmera ou do vídeo e o analisa como foto.
+- **Capturar** (ou espaço) congela o quadro mais nítido dos últimos 12 da câmera ou do vídeo
+  (maior variância do Laplaciano) e o analisa como foto.
 - **Salvar** (Ctrl+S) grava o resultado (a imagem com contornos e etiquetas) em PNG ou JPEG, na
   resolução original.
 - O resultado vem com a cor da lixeira e onde descartar (cores da Resolução CONAMA 275/2001:
@@ -198,7 +209,31 @@ esconde o subtítulo, para todos os controles continuarem visíveis.
   engloba uma pessoa, ele não é desenhado.
 - **Destacar objeto** desenha o contorno de cada item com `src/segmentacao.py` (GrabCut ou
   Otsu, iniciados pela caixa do item). É só visual: a classificação não muda.
-- **Mostrar etapas** exibe as etapas da segmentação (original, filtrada, máscara e contorno).
+- **Mostrar etapas** exibe as 8 etapas da segmentação: original, CLAHE (só em imagem escura),
+  filtro bilateral, bordas de Canny, máscara do GrabCut ou do Otsu, máscara depois da abertura
+  e do fechamento, contorno com casco convexo e retângulo mínimo, e o objeto recortado.
+- **Medidas do objeto** (no painel, com "Destacar objeto"): área, perímetro, circularidade,
+  solidez, proporção, inclinação, cores dominantes e a nitidez e o brilho da imagem.
+- **Laboratório de PDI** (botão no topo ou Ctrl+L) abre uma janela com 33 técnicas clássicas em
+  nove grupos (suavização, realce, bordas, frequência, segmentação, cor, morfologia, forma e
+  características). Cada uma tem parâmetros em controles deslizantes, a explicação do que faz (e
+  onde o app a usa), o antes e depois lado a lado e o histograma. Dá para pôr **ruído na entrada**
+  (gaussiano ou sal e pimenta) e comparar os filtros, e **encadear técnicas num pipeline** (ex.:
+  CLAHE → gaussiano → Otsu → abertura → contornos). Com a câmera ou um vídeo, acompanha ao vivo,
+  inclusive com **fluxo óptico de Lucas-Kanade** sobre cantos de Shi-Tomasi.
+- **Filtro de entrada** (botão "◐ Filtro" no topo): Automático, Mais nitidez, Mais claridade, Clarear,
+  Escurecer, Reduzir ruído ou Cores mais vivas. Vale para a foto e para cada quadro da câmera, antes da
+  análise (no máximo ~15 ms por quadro de 720p). O Automático só corrige o que precisa: clareia e
+  realça o contraste (gama e CLAHE) se a imagem estiver escura, e aumenta a nitidez (unsharp mask) se
+  estiver borrada. O botão fica azul quando há um filtro ligado.
+- **Clicar num item da lista** destaca o objeto na imagem (o resto escurece) e mostra as etapas e
+  as medidas dele.
+- **Desempenho:** gráfico com o tempo de cada etapa e, com a câmera, a curva de quadros por
+  segundo. Com vários itens, a segmentação roda em paralelo (uma thread por item, ~3× mais
+  rápido). A análise de uma foto roda fora da thread da interface: a janela não congela (o
+  aviso "Analisando…" aparece sobre a imagem). **F11** deixa em tela cheia.
+- Se a foto estiver tremida ou desfocada (variância do Laplaciano abaixo de 40) ou escura
+  (brilho médio abaixo de 50), o painel avisa.
 - Abaixo de 85% de confiança o app avisa que o modelo não tem certeza e lembra que rejeitos
   vão no lixo comum.
 

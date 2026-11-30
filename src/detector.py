@@ -224,6 +224,11 @@ def identificar(img: np.ndarray, detector: Detector, clf: Classificador, geral: 
         com_nome = (certeza and classe_det not in detector.sem_nome
                     and conf_det >= detector.nome_min.get(classe_det, 0.0))
         if fixa is not None and certeza:
+            if not com_nome:  # classe que o detector confunde: o classificador geral pode reconhecer o recorte
+                d = classificar(recorte(img, caixa, 0.15)[0], clf, geral) if geral else None
+                if d is not None and d.fonte == "geral":
+                    itens.append(Item(d.nome or NAO_IDENTIFICADO, d.classe, d.confianca, caixa, pelo_objeto=True))
+                    continue
             itens.append(Item(nome if com_nome else NAO_IDENTIFICADO, fixa, conf_det, caixa, pelo_objeto=True))
             continue
         # Margem de 15%, como nos recortes usados no treino do classificador da equipe.

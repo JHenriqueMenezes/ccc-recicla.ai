@@ -1,18 +1,25 @@
 """Localização do objeto na imagem com processamento de imagem clássico (sem rede neural).
 
-Pipeline: redução para no máximo 400 px, filtro bilateral, segmentação (GrabCut ou Otsu),
-abertura e fechamento morfológicos e maior contorno externo. Serve para destacar o objeto;
-não participa da classificação.
+Pipeline: redução para no máximo 400 px, realce de contraste (CLAHE) se a imagem estiver escura,
+filtro bilateral, segmentação (GrabCut ou Otsu), abertura e fechamento morfológicos e maior
+contorno externo. Do contorno saem as medidas do objeto (área, perímetro, circularidade, solidez,
+proporção, inclinação) e, da máscara, as cores dominantes (k-means). As bordas de Canny entram só
+nas etapas exibidas. Serve para destacar e descrever o objeto; não participa da classificação.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
 
+from src.filtros import brilho, clahe, cores_dominantes, nitidez
+
+BRILHO_ESCURA = 85
+"""Brilho médio (canal L, 0 a 255) abaixo disso: a imagem é realçada com CLAHE antes de segmentar."""
 LADO_MAX = 400
 LADO_MIN = 8
 """Imagens menores que isso (depois da redução) não são segmentadas."""
@@ -32,8 +39,14 @@ class Segmentacao:
     bbox: tuple[int, int, int, int] | None
     """(x, y, w, h) na resolução original; None se nenhum objeto foi encontrado."""
     etapas: dict[str, np.ndarray] = field(default_factory=dict)
-    """Imagens BGR na resolução reduzida: "original", "filtrada", "mascara", "contorno"."""
+    """Imagens BGR na resolução reduzida, na ordem do pipeline: "original", "realce", "filtrada",
+    "bordas", "mascara_bruta", "mascara", "contorno", "recorte"."""
     tempo_ms: float = 0.0
+    medidas: dict = field(default_factory=dict)
+    """Sempre: "brilho" e "nitidez". Com objeto: "area" e "perimetro" (px na resolução original),
+    "circularidade", "solidez", "proporcao", "angulo" e "cores" ([(BGR, fração)])."""
+    realcada: bool = False
+    """A imagem estava escura e passou pelo CLAHE antes da segmentação."""
 
 
 def para_bgr(img: np.ndarray) -> np.ndarray:
@@ -98,6 +111,10 @@ def _grabcut(filtrada: np.ndarray, rect: tuple[int, int, int, int]) -> np.ndarra
     entrada = np.bitwise_xor(filtrada, ruido)
     m = np.zeros(filtrada.shape[:2], np.uint8)
     fundo, frente = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+    # O GrabCut inicia os modelos de cor com o gerador aleatório do OpenCV, que é por thread e
+    # guarda o estado entre chamadas: sem semente fixa, o contorno dependeria da ordem das análises
+    # e da thread (os itens são segmentados em paralelo).
+    cv2.setRNGSeed(0)
     cv2.grabCut(entrada, m, rect, fundo, frente, 3, cv2.GC_INIT_WITH_RECT)
     return np.where((m == cv2.GC_FGD) | (m == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
 
@@ -120,11 +137,15 @@ def segmentar(img_bgr: np.ndarray, retangulo: tuple[int, int, int, int] | None =
     h, w = img_r.shape[:2]
     rect = _retangulo_reduzido(retangulo, escala, w, h)
 
-    filtrada = cv2.bilateralFilter(img_r, d=9, sigmaColor=75, sigmaSpace=75)
+    medidas: dict = {"brilho": brilho(img_r), "nitidez": nitidez(img_r)}
+    realcada = medidas["brilho"] < BRILHO_ESCURA
+    base = clahe(img_r) if realcada else img_r
+    filtrada = cv2.bilateralFilter(base, d=9, sigmaColor=75, sigmaSpace=75)
     if _sem_objeto(filtrada, rect):
         mascara = np.zeros((h, w), np.uint8)
     else:
         mascara = _grabcut(filtrada, rect) if metodo == "grabcut" else _otsu(filtrada, rect)
+    bruta = mascara
 
     elem = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     mascara = cv2.morphologyEx(mascara, cv2.MORPH_OPEN, elem, iterations=2)
@@ -138,22 +159,46 @@ def segmentar(img_bgr: np.ndarray, retangulo: tuple[int, int, int, int] | None =
     desenho = img_r.copy()
     contorno = bbox = None
     if maior is not None:
+        casco = cv2.convexHull(maior)
+        retangulo = cv2.minAreaRect(maior)
+        cv2.drawContours(desenho, [casco], -1, (255, 200, 0), 1, cv2.LINE_AA)                     # casco: azul
+        cv2.drawContours(desenho, [np.int32(cv2.boxPoints(retangulo))], -1, (0, 220, 255), 1, cv2.LINE_AA)
         cv2.drawContours(desenho, [maior], -1, (0, 220, 0), 2)  # verde: aparece em fundo claro e escuro
         contorno = np.round(maior / escala).astype(np.int32)
         contorno[..., 0] = np.clip(contorno[..., 0], 0, w0 - 1)
         contorno[..., 1] = np.clip(contorno[..., 1], 0, h0 - 1)
         bbox = tuple(int(v) for v in cv2.boundingRect(contorno))
+        area, perimetro = cv2.contourArea(maior), cv2.arcLength(maior, True)
+        (_, _), (rw, rh), angulo = retangulo
+        medidas.update(
+            area=area / escala ** 2, perimetro=perimetro / escala,
+            circularidade=4 * math.pi * area / max(perimetro ** 2, 1e-6),
+            solidez=area / max(cv2.contourArea(casco), 1e-6),
+            proporcao=max(rw, rh) / max(min(rw, rh), 1e-6), angulo=angulo,
+            cores=cores_dominantes(img_r, mascara))
+
+    # Só para mostrar: bordas de Canny com limiares pela mediana do brilho, e o objeto sem fundo.
+    cinza = cv2.cvtColor(filtrada, cv2.COLOR_BGR2GRAY)
+    mediana = float(np.median(cinza))
+    bordas = cv2.Canny(cinza, int(max(0, 0.66 * mediana)), int(min(255, 1.33 * mediana) or 1))
+    xadrez = np.where((np.indices((h, w)).sum(axis=0) // 8) % 2 == 0, 205, 235).astype(np.uint8)
+    recorte = np.where(mascara[..., None] > 0, img_r, cv2.cvtColor(xadrez, cv2.COLOR_GRAY2BGR))
 
     mascara_original = (mascara if escala == 1 else
                         cv2.resize(mascara, (w0, h0), interpolation=cv2.INTER_NEAREST))
+    cinza_bgr = lambda m: cv2.cvtColor(m, cv2.COLOR_GRAY2BGR)  # noqa: E731
     etapas = {
         "original": img_r,
+        "realce": base,
         "filtrada": filtrada,
-        "mascara": cv2.cvtColor(mascara, cv2.COLOR_GRAY2BGR),
+        "bordas": cinza_bgr(bordas),
+        "mascara_bruta": cinza_bgr(bruta),
+        "mascara": cinza_bgr(mascara),
         "contorno": desenho,
+        "recorte": recorte,
     }
     return Segmentacao(mascara_original, contorno, bbox, etapas,
-                       (time.perf_counter() - inicio) * 1000)
+                       (time.perf_counter() - inicio) * 1000, medidas, realcada)
 
 
 def segmentar_caixa(img_bgr: np.ndarray, caixa: tuple[int, int, int, int], metodo: str = "grabcut",

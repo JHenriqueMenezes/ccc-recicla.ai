@@ -7,9 +7,13 @@ brócolis, abóbora, garrafa, caixa, sacola... Quando a soma das notas dos alime
 embalagens) passa de MASSA_MIN, a categoria vem do objeto, como no detector; senão, decide o
 classificador da equipe.
 
+Rejeitos (fralda, papel higiênico, papel-toalha, curativo) têm um limite mais alto, MASSA_REJEITO:
+o detector não os reconhece em fotos reais (notas perto de 0), e o classificador da equipe só
+conhece orgânico e reciclável, então sem isto eles saíam "reciclável". Um papel amassado na mão já
+saiu "diaper" 0,99, por isso o limite alto.
+
 Ficam de fora de propósito, porque nos testes confundiram coisas diferentes:
 - fungos (uma sacola plástica escura saiu "stinkhorn" 0,60; casca de ovo, "mushroom");
-- fralda, papel higiênico e papel-toalha (papel amassado na mão saiu "diaper" 0,99);
 - louça, copos e baldes (o material pode ser qualquer um: quem decide é o classificador da equipe).
 """
 
@@ -47,16 +51,27 @@ EMBALAGENS = [
     922,  # menu
 ]
 """Índices do ImageNet de garrafas, caixas, sacolas, envelopes e papel impresso."""
+REJEITOS = [
+    419,  # Band Aid
+    529,  # diaper
+    700,  # paper towel
+    999,  # toilet tissue
+]
+"""Índices do ImageNet de curativo, fralda, papel-toalha e papel higiênico (lixo comum)."""
 NOMES = {
     954: "Banana", 950: "Fruta cítrica", 951: "Fruta cítrica", 953: "Abacaxi", 949: "Morango",
     937: "Brócolis", 938: "Couve-flor", 987: "Milho", 998: "Milho", 930: "Pão", 931: "Pão", 963: "Pizza",
     478: "Caixa", 728: "Sacola plástica", 898: "Garrafa", 737: "Garrafa", 440: "Garrafa", 907: "Garrafa",
+    419: "Curativo", 529: "Fralda", 700: "Papel-toalha", 999: "Papel higiênico",
 }
 """Objetos cujo nome aparece quando o classificador geral tem certeza. Os outros alimentos e
 embalagens decidem a categoria, mas sem nome: nos testes ele chamou uma maçã vermelha de romã e
 um melão de abóbora."""
 MASSA_MIN = 0.50
 """Soma mínima das notas de uma categoria para o classificador geral decidir."""
+MASSA_REJEITO = 0.60
+"""Para rejeito, mais alto: nos testes, fraldas, rolos de papel e curativos deram de 0,91 a 1,00,
+e garrafas, caixas, papel e embalagens, no máximo 0,36."""
 NOME_MIN = 0.70
 """Nota mínima de um nome (somando as classes que levam a ele: "ear" + "corn" = milho) para
 mostrá-lo."""
@@ -65,7 +80,7 @@ mostrá-lo."""
 @dataclass
 class Decisao:
     classe: str
-    """"organico", "reciclavel" (ou "rejeito", que só vem do detector)."""
+    """"organico", "reciclavel" ou "rejeito"."""
     confianca: float
     nome: str | None = None
     """Objeto reconhecido pelo classificador geral, quando ele tem certeza."""
@@ -83,9 +98,10 @@ class ClassificadorGeral:
 
 def reconhecer(p_geral: np.ndarray) -> Decisao | None:
     """Categoria pelo objeto que o classificador geral reconhece, se ele tiver segurança."""
-    for classe, ids in (("organico", ALIMENTOS), ("reciclavel", EMBALAGENS)):
+    for classe, ids, minimo in (("organico", ALIMENTOS, MASSA_MIN), ("reciclavel", EMBALAGENS, MASSA_MIN),
+                                ("rejeito", REJEITOS, MASSA_REJEITO)):
         massa = float(p_geral[ids].sum())
-        if massa >= MASSA_MIN:
+        if massa >= minimo:
             notas: dict[str, float] = {}
             for i in ids:
                 if i in NOMES:

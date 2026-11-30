@@ -25,6 +25,8 @@ import sys
 import threading
 import time
 import tkinter as tk
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -39,6 +41,7 @@ except ImportError:
 
 RAIZ = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RAIZ))
+from src import filtros as F  # noqa: E402
 from src.classificador import Classificador  # noqa: E402
 from src.detector import Detector, Item, identificar  # noqa: E402
 from src.geral import ClassificadorGeral, Decisao, decidir  # noqa: E402
@@ -49,7 +52,17 @@ EXT_VIDEO = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 LIMIAR_CONFIANCA = 0.85
 LIMIAR_DETECTOR = 0.50
 """Para alimentos a confiança é a do detector, que costuma ficar entre 0,5 e 0,9 quando acerta."""
-MINIATURA = (200, 150)
+MINIATURA = (180, 135)
+"""Tamanho máximo de cada miniatura das etapas (elas encolhem para caber oito numa linha)."""
+NOMES_ETAPAS = ["1. Original (reduzida)", "2. CLAHE (imagem escura)", "3. Filtro bilateral", "4. Bordas (Canny)",
+                "5. Máscara ({metodo})", "6. Abertura e fechamento", "7. Contorno, casco convexo\ne retângulo mínimo",
+                "8. Objeto recortado"]
+NITIDEZ_MIN = 40.0
+"""Variância do Laplaciano abaixo disso: a foto provavelmente está tremida ou desfocada."""
+BRILHO_MIN = 50.0
+"""Brilho médio (L de 0 a 255) abaixo disso: a foto está escura."""
+SEGMENTADORES = ThreadPoolExecutor(max_workers=4, thread_name_prefix="segmentacao")
+"""Threads que segmentam os itens em paralelo (com mais de 4 o ganho some: memória e núcleos lentos)."""
 LARGURA_PAINEL = 360
 SUAVIZACAO = 0.35
 """Peso do quadro novo na média das probabilidades da câmera (evita que o resultado pisque)."""
@@ -161,8 +174,11 @@ def analise_pesada(img: np.ndarray, frac: float, metodo: str, detector: Detector
     if destacar:
         t0 = time.perf_counter()
         if itens:
-            for it in itens:
-                it.seg = segmentar_caixa(img, it.caixa, metodo)
+            # Um item por thread: o OpenCV libera o GIL, então os GrabCuts rodam em núcleos
+            # diferentes (~3x mais rápido com 4 itens), com o mesmo resultado (semente fixa).
+            segs = SEGMENTADORES.map(lambda it: segmentar_caixa(img, it.caixa, metodo), itens)
+            for it, s in zip(itens, segs):
+                it.seg = s
         else:
             seg = segmentar(img, retangulo_central(img, frac) if frac < 1 else None, metodo)
             if seg.contorno is not None and contorna_pessoa(seg, pessoas):
@@ -258,6 +274,279 @@ class Camera:
         self.ativa = False
 
 
+class Laboratorio:
+    """Laboratório de PDI: aplica uma técnica clássica (src/filtros.py) à imagem atual do app, com
+    os parâmetros em controles deslizantes, o antes e depois e o histograma. Com a câmera ligada,
+    acompanha o vídeo ao vivo."""
+
+    LADO = 560
+    """Maior lado da imagem processada na tela (rapidez); ao salvar, até 2000 px."""
+
+    def __init__(self, app: "App"):
+        self.app, P = app, app.P
+        self.jan = jan = app.pintar(tk.Toplevel(app.raiz), bg="fundo")
+        jan.title("Laboratório de PDI · Recicla.ai")
+        jan.iconphoto(False, app.icone)
+        jan.geometry(f"{min(1280, app.raiz.winfo_screenwidth() - 80)}x{min(780, app.raiz.winfo_screenheight() - 120)}")
+        jan.minsize(900, 560)
+        jan.protocol("WM_DELETE_WINDOW", self.fechar)
+        jan.columnconfigure(1, weight=1)
+        jan.rowconfigure(0, weight=1)
+        jan.bind("<Escape>", lambda _: self.fechar())
+
+        esquerda = app.pintar(tk.Frame(jan), bg="fundo")
+        esquerda.grid(row=0, column=0, sticky="ns", padx=(16, 8), pady=16)
+        c = app.cartao(esquerda, "Técnica")
+        c.pack(fill="x")
+        self.arvore = ttk.Treeview(c.interno, show="tree", height=17, selectmode="browse")
+        self.arvore.column("#0", width=270)
+        self.arvore.pack(fill="x")
+        self.por_id: dict[str, F.Tecnica] = {}
+        for grupo in F.GRUPOS:
+            g = self.arvore.insert("", "end", text=grupo, open=True)
+            for t in F.TECNICAS:
+                if t.grupo == grupo:
+                    self.por_id[self.arvore.insert(g, "end", text=t.nome)] = t
+        self.arvore.bind("<<TreeviewSelect>>", self.ao_escolher)
+
+        self.cartao_params = app.cartao(esquerda, "Parâmetros")
+        self.cartao_params.pack(fill="x", pady=(10, 0))
+        self.descricao = app.rotulo(self.cartao_params.interno, wraplength=270, justify="left", cor="texto2", tamanho=9)
+        self.descricao.pack(anchor="w")
+        self.area_params = app.pintar(tk.Frame(self.cartao_params.interno), bg="cartao")
+        self.area_params.pack(fill="x", pady=(8, 0))
+        self.info = app.rotulo(self.cartao_params.interno, wraplength=270, justify="left", cor="aviso", tamanho=9)
+        self.info.pack(anchor="w", pady=(6, 0))
+        botoes = app.pintar(tk.Frame(esquerda), bg="fundo")
+        botoes.pack(fill="x", pady=(10, 0))
+        app.botao(botoes, "Restaurar padrões", self.restaurar).pack(side="left")
+        app.botao(botoes, "Salvar resultado", self.salvar).pack(side="left", padx=(6, 0))
+
+        direita = app.pintar(tk.Frame(jan), bg="fundo")
+        direita.grid(row=0, column=1, sticky="nsew", padx=(8, 16), pady=16)
+        direita.columnconfigure((0, 1), weight=1, uniform="img")
+        direita.rowconfigure(1, weight=1)
+        self.titulos, self.paineis = [], []
+        for col, titulo in enumerate(("Original", "Resultado")):
+            t = app.rotulo(direita, titulo, "fundo", "texto2", 10, negrito=True)
+            t.grid(row=0, column=col, sticky="w", pady=(0, 4))
+            self.titulos.append(t)
+            quadro = app.pintar(tk.Frame(direita, highlightthickness=1), bg="visor", highlightbackground="borda")
+            quadro.grid(row=1, column=col, sticky="nsew", padx=(0 if col else 0, 0 if col else 8))
+            img = app.pintar(tk.Label(quadro, bd=0), bg="visor")
+            img.place(relx=0.5, rely=0.5, anchor="center")
+            self.paineis.append((quadro, img))
+        # Entrada com ruído (para ver os filtros limpando) e pipeline (técnicas encadeadas).
+        barra = app.pintar(tk.Frame(direita), bg="fundo")
+        barra.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ttk.Label(barra, text="Ruído na entrada", style="Fundo.TLabel").pack(side="left")
+        self.ruido = tk.StringVar(value="nenhum")
+        combo = ttk.Combobox(barra, textvariable=self.ruido, values=["nenhum", "gaussiano", "sal e pimenta"],
+                             state="readonly", width=13, takefocus=False)
+        combo.pack(side="left", padx=(8, 6))
+        combo.bind("<<ComboboxSelected>>", lambda _: self.agendar())
+        Dica(combo, "Acrescenta ruído à imagem antes da técnica (com semente fixa), para comparar os "
+                    "filtros: a mediana limpa o sal e pimenta; o gaussiano e o bilateral, o ruído gaussiano.")
+        self.intensidade = tk.DoubleVar(value=20)
+        ttk.Scale(barra, from_=1, to=40, variable=self.intensidade, length=110, takefocus=False,
+                  command=lambda _=None: self.agendar()).pack(side="left")
+        ttk.Separator(barra, orient="vertical").pack(side="left", fill="y", padx=12)
+        ttk.Label(barra, text="Pipeline", style="Fundo.TLabel").pack(side="left")
+        for texto, acao, dica in (
+                ("+ Adicionar", self.adicionar_etapa, "Congela a técnica atual, com estes parâmetros, como uma etapa "
+                                                      "do pipeline; a próxima técnica é aplicada sobre o resultado."),
+                ("Desfazer", self.desfazer_etapa, "Tira a última etapa do pipeline."),
+                ("Limpar", self.limpar_pipeline, "Esvazia o pipeline.")):
+            b = app.botao(barra, texto, acao)
+            b.pack(side="left", padx=(6, 0))
+            Dica(b, dica)
+        self.pipeline_txt = app.rotulo(direita, "", "fundo", "texto", 9, justify="left", anchor="w")
+        self.pipeline_txt.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        app.rotulo(direita, "Histograma (escala log)  ·  área cinza: brilho da entrada  ·  linhas: resultado "
+                            "(B, G, R ou cinza)",
+                   "fundo", "texto2", 9).grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 4))
+        self.hist = app.pintar(tk.Label(direita, bd=0, height=120), bg="visor")
+        self.hist.grid(row=5, column=0, columnspan=2, sticky="ew")
+        self.fonte_txt = app.rotulo(direita, "", "fundo", "texto2", 9)
+        self.fonte_txt.grid(row=6, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        self.valores: dict[str, tk.DoubleVar] = {}
+        self.tecnica: F.Tecnica | None = None
+        self.pipeline: list[tuple[F.Tecnica, dict[str, float]]] = []
+        self.fonte_img: np.ndarray | None = None
+        self.agendado: str | None = None
+        self.fotos: list[ImageTk.PhotoImage] = []
+        self.resultado: tuple[np.ndarray, np.ndarray] | None = None
+        # O ORB leva ~1,5 s na primeira chamada (inicialização); aquece em segundo plano.
+        threading.Thread(target=lambda: cv2.ORB_create(10).detect(np.zeros((64, 64), np.uint8), None),
+                         daemon=True).start()
+        primeira = next(iter(self.por_id))
+        self.arvore.selection_set(primeira)
+        self.arvore.see(primeira)
+        jan.bind("<Configure>", lambda e: self.agendar() if e.widget is jan else None)
+        self.vigiar()
+
+    def ao_escolher(self, _evento=None) -> None:
+        sel = self.arvore.selection()
+        if not sel or sel[0] not in self.por_id:
+            return
+        self.tecnica = t = self.por_id[sel[0]]
+        self.descricao.config(text=t.descricao)
+        for w in self.area_params.winfo_children():
+            w.destroy()
+        self.valores = {}
+        for p in t.params:
+            var = tk.DoubleVar(value=p.padrao)
+            self.valores[p.chave] = var
+            linha = self.app.pintar(tk.Frame(self.area_params), bg="cartao")
+            linha.pack(fill="x", pady=2)
+            self.app.rotulo(linha, p.rotulo, tamanho=9).pack(anchor="w")
+            valor = self.app.rotulo(linha, "", cor="texto2", tamanho=9, width=6, anchor="e")
+            valor.pack(side="right")
+            escala = ttk.Scale(linha, from_=p.minimo, to=p.maximo, variable=var, takefocus=False,
+                               command=lambda _=None, p=p, var=var, valor=valor: self.ao_mudar(p, var, valor))
+            escala.pack(side="left", fill="x", expand=True)
+            self.ao_mudar(p, var, valor, agendar=False)
+        if not t.params:
+            self.app.rotulo(self.area_params, "Sem parâmetros.", cor="texto2", tamanho=9).pack(anchor="w")
+        self.processar()
+
+    def ao_mudar(self, p: F.Parametro, var: tk.DoubleVar, valor: tk.Label, agendar: bool = True) -> None:
+        v = p.ajustar(var.get())
+        valor.config(text=f"{v:g}" if p.passo < 1 else f"{int(v)}")
+        if agendar:
+            self.agendar()
+
+    def restaurar(self) -> None:
+        if self.tecnica:
+            for p in self.tecnica.params:
+                self.valores[p.chave].set(p.padrao)
+            self.ao_escolher()
+
+    def agendar(self) -> None:
+        if self.agendado:
+            self.jan.after_cancel(self.agendado)
+        self.agendado = self.jan.after(40, self.processar)
+
+    def vigiar(self) -> None:
+        """Com a câmera ou um vídeo, reprocessa quando chega um quadro novo."""
+        if not self.jan.winfo_exists():
+            return
+        if self.app.img is not self.fonte_img:
+            self.processar()
+        self.jan.after(80, self.vigiar)
+
+    def valores_atuais(self) -> dict[str, float]:
+        return {k: v.get() for k, v in self.valores.items()}
+
+    @staticmethod
+    def reduzir(img: np.ndarray, lado: int) -> np.ndarray:
+        escala = min(1.0, lado / max(img.shape[:2]))
+        return img if escala == 1 else cv2.resize(img, None, fx=escala, fy=escala, interpolation=cv2.INTER_AREA)
+
+    def executar(self, img: np.ndarray) -> tuple[np.ndarray, np.ndarray, str]:
+        """(entrada com ruído, resultado, informação): ruído -> etapas do pipeline -> técnica atual."""
+        bgr = lambda x: cv2.cvtColor(x, cv2.COLOR_GRAY2BGR) if x.ndim == 2 else x  # noqa: E731
+        entrada = F.adicionar_ruido(img, self.ruido.get(), self.intensidade.get())
+        x, info = entrada, ""
+        try:
+            for tecnica, valores in self.pipeline:
+                x, info = F.aplicar(tecnica, bgr(x), valores)
+            if self.tecnica is not None:
+                x, info = F.aplicar(self.tecnica, bgr(x), self.valores_atuais())
+        except cv2.error as e:  # combinação de parâmetros que o OpenCV recusa nesta imagem
+            info = f"O OpenCV recusou estes parâmetros nesta imagem: {str(e).splitlines()[-1][:120]}"
+        return entrada, x, info
+
+    def adicionar_etapa(self) -> None:
+        if self.tecnica is None:
+            return
+        self.pipeline.append((self.tecnica, self.valores_atuais()))
+        self.tecnica = None  # a próxima técnica escolhida entra sobre o resultado
+        self.arvore.selection_remove(*self.arvore.selection())
+        for w in self.area_params.winfo_children():
+            w.destroy()
+        self.descricao.config(text="Etapa adicionada ao pipeline. Escolha a próxima técnica: ela é aplicada "
+                                   "sobre o resultado das etapas anteriores.")
+        self.processar()
+
+    def desfazer_etapa(self) -> None:
+        if self.pipeline:
+            self.pipeline.pop()
+            self.processar()
+
+    def limpar_pipeline(self) -> None:
+        self.pipeline.clear()
+        self.processar()
+
+    def processar(self) -> None:
+        self.agendado = None
+        if not self.jan.winfo_exists():
+            return
+        passos = [t.nome for t, _ in self.pipeline] + ([f"[{self.tecnica.nome}]"] if self.tecnica else [])
+        self.pipeline_txt.config(text=("Pipeline:  " + "  →  ".join(passos)) if self.pipeline else
+                                 "Pipeline vazio: só a técnica escolhida. \"+ Adicionar\" encadeia técnicas "
+                                 "(ex.: CLAHE → gaussiano → Otsu → abertura → contornos).")
+        self.fonte_img = self.app.img
+        if self.fonte_img is None:
+            for _, img in self.paineis:
+                img.config(image="", text="Abra uma imagem ou ligue a câmera\nna janela principal.",
+                           fg=self.app.P["texto2"], font=(FONTE, 11))
+            self.fonte_txt.config(text="")
+            return
+        t0 = time.perf_counter()
+        original, resultado, info = self.executar(self.reduzir(self.fonte_img, self.LADO))
+        ms = (time.perf_counter() - t0) * 1000
+        self.resultado = (original, resultado)
+        self.info.config(text=info)
+        ruido = self.ruido.get()
+        self.titulos[0].config(text="Entrada" + (f" (com ruído {ruido}, intensidade {self.intensidade.get():.0f})"
+                                                 if ruido != "nenhum" else ""))
+        self.titulos[1].config(text="Resultado" + (f" do pipeline ({len(passos)} etapa{'s' * (len(passos) > 1)})"
+                                                   if self.pipeline else ""))
+        self.fotos = []
+        for (quadro, rotulo), im in zip(self.paineis, (original, resultado)):
+            w, h = max(quadro.winfo_width() - 8, 100), max(quadro.winfo_height() - 8, 80)
+            esc = min(w / im.shape[1], h / im.shape[0])
+            rgb = cv2.cvtColor(im, cv2.COLOR_GRAY2RGB if im.ndim == 2 else cv2.COLOR_BGR2RGB)
+            rgb = cv2.resize(rgb, (max(1, int(im.shape[1] * esc)), max(1, int(im.shape[0] * esc))),
+                             interpolation=cv2.INTER_AREA if esc < 1 else cv2.INTER_LINEAR)
+            foto = ImageTk.PhotoImage(Image.fromarray(rgb))
+            self.fotos.append(foto)
+            rotulo.config(image=foto, text="")
+        fundo = hex_para_rgb(self.app.P["visor"])[::-1]
+        larg = max(self.hist.winfo_width(), 400)
+        hist = F.desenhar_histograma(original, resultado, larg, 120, fundo=fundo,
+                                     grade=tuple(min(255, c + 30) for c in fundo))
+        foto = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(hist, cv2.COLOR_BGR2RGB)))
+        self.fotos.append(foto)
+        self.hist.config(image=foto)
+        origem = "câmera ao vivo" if self.app.camera is not None else self.app.nome_arquivo.cget("text")
+        nome = " → ".join(passos) or "Sem técnica"
+        self.fonte_txt.config(text=f"{nome}: {ms:.1f} ms em {original.shape[1]} x {original.shape[0]}"
+                                   f"  ·  imagem: {origem}  ·  Esc fecha")
+
+    def salvar(self) -> None:
+        if self.app.img is None or (self.tecnica is None and not self.pipeline):
+            return
+        primeira = (self.pipeline[0][0] if self.pipeline else self.tecnica).nome.split()[0].lower()
+        caminho = filedialog.asksaveasfilename(
+            parent=self.jan, title="Salvar resultado do laboratório", defaultextension=".png",
+            initialfile=f"lab_{primeira}_{time.strftime('%H%M%S')}.png",
+            filetypes=[("PNG", "*.png"), ("JPEG", "*.jpg *.jpeg")])
+        if not caminho:
+            return
+        _, resultado, _ = self.executar(self.reduzir(self.app.img, 2000))
+        ok, buf = cv2.imencode(Path(caminho).suffix or ".png", resultado)
+        if ok:
+            buf.tofile(caminho)
+            self.fonte_txt.config(text=f"Salvo em {caminho}")
+
+    def fechar(self) -> None:
+        self.app.laboratorio = None
+        self.jan.destroy()
+
+
 class App:
     def __init__(self, raiz: tk.Tk, modelo: str, detector: str | None = None, camera: str = "0",
                  tema: str = "escuro", geral: str | None = None):
@@ -271,8 +560,22 @@ class App:
         self.clf_fundo: Classificador | None = None
         self.det_fundo: Detector | None = None
         self.geral_fundo: ClassificadorGeral | None = None
+        self.laboratorio: Laboratorio | None = None
+        self.item_sel: int | None = None
+        self.bruta: np.ndarray | None = None
+        self.analisador = ThreadPoolExecutor(max_workers=1, thread_name_prefix="analise")
+        """Uma análise de foto por vez, fora da thread da interface."""
+        self.trabalho = None
+        self.geracao_foto = 0
+        """Imagem como veio (sem o filtro de entrada)."""
+        """Índice do item clicado na lista (destacado na imagem)."""
+        self.historico_fps: deque[float] = deque(maxlen=90)
         self.decisao: Decisao | None = None
         self.media_geral: np.ndarray | None = None
+        self.recentes: deque[tuple[float, np.ndarray]] = deque(maxlen=12)
+        """Últimos quadros da câmera com a nitidez de cada um (para o Capturar escolher o melhor)."""
+        self.qualidade = (999.0, 128.0)
+        """(nitidez, brilho) da área analisada."""
 
         self.img: np.ndarray | None = None
         self.seg: Segmentacao | None = None
@@ -333,6 +636,10 @@ class App:
         raiz.bind("<Control-V>", self.tecla(self.colar))
         raiz.bind("<Control-s>", self.tecla(self.salvar))
         raiz.bind("<Control-S>", self.tecla(self.salvar))
+        raiz.bind("<Control-l>", self.tecla(self.abrir_laboratorio))
+        raiz.bind("<Control-L>", self.tecla(self.abrir_laboratorio))
+        raiz.bind("<F11>", lambda _: raiz.attributes("-fullscreen", not raiz.attributes("-fullscreen")))
+        raiz.bind("<Escape>", lambda _: raiz.attributes("-fullscreen", False))
         self.atualizar()
 
     # Construção da interface
@@ -383,20 +690,44 @@ class App:
         self.botao_tema.pack(side="right")
         Dica(self.botao_tema, "Troca entre o tema escuro e o claro (o claro costuma ler melhor em projetor).")
         self.texto_tema()
-        modelos = " + ".join(["Classificador da equipe"] + (["geral"] if self.geral else []) +
-                             (["detector"] if self.det else []))
-        info = self.rotulo(topo, f"{modelos}  ·  OpenCV {cv2.__version__} (cv2.dnn)  ·  CPU", "topo", "texto2", 10)
+        botao_lab = self.botao(topo, "⚗  Laboratório de PDI", self.abrir_laboratorio)
+        botao_lab.pack(side="right", padx=(0, 8))
+        Dica(botao_lab, "Abre o laboratório de processamento de imagens (Ctrl+L): filtros, realce, bordas, "
+                        "limiares, morfologia e cor, com parâmetros ajustáveis e histograma, na imagem "
+                        "atual ou na câmera ao vivo.")
+        # Filtro de entrada: aplicado à foto e a cada quadro da câmera antes da análise.
+        self.preset = tk.StringVar(value="Nenhum")
+        self.t_filtro = 0.0
+        self.menu_filtro = tk.Menu(self.raiz, tearoff=False, font=(FONTE, 10))
+        for nome_preset, (_, descricao) in F.PRESETS.items():
+            self.menu_filtro.add_radiobutton(label=nome_preset, value=nome_preset, variable=self.preset,
+                                             command=self.mudar_filtro)
+        self.botao_filtro = self.botao(topo, "", self.abrir_menu_filtro, width=24)
+        self.botao_filtro.pack(side="right", padx=(0, 8))
+        self.dica_filtro = Dica(self.botao_filtro, "")
+        self.texto_filtro()
+        modelos = ["classificador da equipe"] + (["classificador geral"] if self.geral else []) + (
+            ["detector"] if self.det else [])
+        info = self.rotulo(topo, f"{len(modelos)} redes  ·  OpenCV {cv2.__version__} (cv2.dnn)  ·  CPU", "topo",
+                           "texto2", 10)
         info.pack(side="right", padx=(0, 16), pady=(4, 0))
+        Dica(info, "Redes neurais executadas com o módulo dnn do OpenCV: " + ", ".join(modelos) + ".")
         self.pintar(tk.Frame(self.raiz, height=1), bg="borda").grid(row=0, column=0, columnspan=2, sticky="sew")
 
         def ajustar(evento: tk.Event) -> None:
-            # Em telas estreitas (projetor em 1024 x 768) o subtítulo sai, para não cobrir o resto.
-            fixos = sum(w.winfo_reqwidth() for w in (icone_lbl, nome, info, self.botao_tema)) + 90
-            cabe = evento.width >= fixos + subtitulo.winfo_reqwidth()
-            if cabe and not subtitulo.winfo_manager():
-                subtitulo.pack(side="left", padx=(14, 0), pady=(6, 0), after=nome)
-            elif not cabe and subtitulo.winfo_manager():
-                subtitulo.pack_forget()
+            # Em telas estreitas (projetor em 1024 x 768) saem o subtítulo e, se preciso, a linha das
+            # redes, para não cobrir os botões.
+            botoes = sum(w.winfo_reqwidth() for w in (icone_lbl, nome, self.botao_filtro, botao_lab,
+                                                         self.botao_tema)) + 110
+            for rotulo, extra, depois in ((info, 0, None), (subtitulo, info.winfo_reqwidth(), nome)):
+                cabe = evento.width >= botoes + extra + rotulo.winfo_reqwidth()
+                if cabe and not rotulo.winfo_manager():
+                    if depois is None:
+                        rotulo.pack(side="right", padx=(0, 16), pady=(4, 0), after=self.botao_filtro)
+                    else:
+                        rotulo.pack(side="left", padx=(14, 0), pady=(6, 0), after=depois)
+                elif not cabe and rotulo.winfo_manager():
+                    rotulo.pack_forget()
         topo.bind("<Configure>", ajustar)
 
     def construir_barras(self, camera: str) -> None:
@@ -469,7 +800,7 @@ class App:
         combo.bind("<<ComboboxSelected>>", lambda _: self.atualizar())
         self.mostrar_etapas = tk.BooleanVar(value=False)
         colocar(ttk.Checkbutton(opcoes, text="Mostrar etapas", variable=self.mostrar_etapas, style=chave,
-                                command=self.atualizar, takefocus=False),
+                                command=self.alternar_etapas, takefocus=False),
                 "Mostra as etapas da segmentação: imagem reduzida, filtro bilateral, máscara e "
                 "maior contorno.", padx=(12, 0))
 
@@ -479,6 +810,8 @@ class App:
         self.area.grid(row=3, column=0, sticky="nsew", padx=(16, 8))
         self.visor = self.pintar(tk.Label(self.area, bd=0), bg="visor")
         self.visor.place(relx=0.5, rely=0.5, anchor="center")
+        self.analisando = tk.Label(self.area, text="  Analisando…  ", font=(FONTE, 11, "bold"), bg="#4cc2ff",
+                                   fg="#0b0b0b", bd=0, padx=6, pady=3)
         self.area.bind("<Configure>", self.ao_redimensionar)
 
     def construir_painel(self) -> None:
@@ -520,10 +853,11 @@ class App:
         self.aviso = self.rotulo(self.cartao_aviso.interno, cor="aviso", wraplength=largura, justify="left")
         self.aviso.pack(anchor="w")
 
-        self.cartao_itens = self.cartao(lado, "Itens na imagem")
-        self.lista = self.pintar(tk.Canvas(self.cartao_itens.interno, width=largura, height=0,
+        self.cartao_itens = self.cartao(lado, "Itens na imagem  ·  clique para destacar")
+        self.lista = self.pintar(tk.Canvas(self.cartao_itens.interno, width=largura, height=0, cursor="hand2",
                                            highlightthickness=0), bg="cartao")
         self.lista.pack(anchor="w")
+        self.lista.bind("<Button-1>", self.clicar_lista)
 
         self.cartao_descarte = self.cartao(lado, "Onde descartar")
         self.lixeiras = self.pintar(tk.Canvas(self.cartao_descarte.interno, width=largura, height=84,
@@ -542,15 +876,28 @@ class App:
         if self.geral is not None:
             self.linha_geral.pack(anchor="w", pady=(4, 0))
 
+        self.cartao_medidas = self.cartao(lado, "Medidas do objeto")
+        self.medidas_txt = self.rotulo(self.cartao_medidas.interno, "", tamanho=9, justify="left")
+        self.medidas_txt.pack(anchor="w")
+        self.paleta = self.pintar(tk.Canvas(self.cartao_medidas.interno, width=largura, height=26,
+                                            highlightthickness=0), bg="cartao")
+        self.paleta.pack(anchor="w", pady=(4, 0))
+        Dica(self.cartao_medidas, "Descritores do maior contorno (cv2.contourArea, arcLength, convexHull, "
+                                  "minAreaRect) e cores dominantes por k-means dentro da máscara.")
+
         self.cartao_tempos = self.cartao(lado, "Desempenho")
-        self.tempos = self.rotulo(self.cartao_tempos.interno, "—", cor="texto2", tamanho=9, justify="left")
-        self.tempos.pack(anchor="w")
+        self.grafico = self.pintar(tk.Canvas(self.cartao_tempos.interno, width=largura, height=1,
+                                             highlightthickness=0), bg="cartao")
+        self.grafico.pack(anchor="w")
+        Dica(self.cartao_tempos, "Tempo de cada etapa da última análise, em CPU (cv2.dnn). Com a câmera, a "
+                                 "detecção e a segmentação rodam numa thread à parte, e a curva mostra os "
+                                 "quadros por segundo dos últimos segundos.")
         self.aviso_seg = self.rotulo(self.cartao_tempos.interno, cor="aviso", tamanho=9, wraplength=largura,
                                      justify="left")
         self.aviso_seg.pack(anchor="w")
 
         self.ordem_cartoes = [self.cartao_aviso, self.cartao_itens, self.cartao_descarte,
-                              self.cartao_prob, self.cartao_tempos]
+                              self.cartao_prob, self.cartao_medidas, self.cartao_tempos]
         self.cartoes_visiveis: list[tk.Frame] | None = None
 
     def ajustar_rolagem(self, _evento=None) -> None:
@@ -576,16 +923,17 @@ class App:
         self.etapas.grid(row=4, column=0, sticky="ew")
         self.etapas.grid_remove()
         self.titulo_etapas = ttk.Label(self.etapas, text="", style="Fundo.TLabel", font=(FONTE, 10, "bold"))
-        self.titulo_etapas.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
+        self.titulo_etapas.grid(row=0, column=0, columnspan=8, sticky="w", pady=(0, 6))
         self.miniaturas: list[tuple[tk.Label, ttk.Label]] = []
         self.fotos_etapas: list[ImageTk.PhotoImage] = []
-        for i in range(4):
+        for i in range(len(NOMES_ETAPAS)):
             c = self.cartao(self.etapas)
-            c.grid(row=1, column=i, padx=(0, 10), sticky="n")
+            c.interno.pack_configure(padx=6, pady=(6, 8))
+            c.grid(row=1, column=i, padx=(0, 6), sticky="n")
             img = self.pintar(tk.Label(c.interno, bd=0), bg="cartao")
             img.pack()
-            txt = self.rotulo(c.interno, cor="texto2", tamanho=9)
-            txt.pack(anchor="w", pady=(6, 0))
+            txt = self.rotulo(c.interno, cor="texto2", tamanho=8, justify="left")
+            txt.pack(anchor="w", pady=(4, 0))
             self.miniaturas.append((img, txt))
 
     def construir_status(self) -> None:
@@ -594,12 +942,54 @@ class App:
         barra = self.pintar(tk.Frame(self.raiz, padx=16, pady=5), bg="topo")
         barra.grid(row=6, column=0, columnspan=2, sticky="ew")
         self.rotulo(barra, "CCC309 – PIVC  ·  UPF 2026/2", "topo", "texto2", 9).pack(side="right")
-        self.rotulo(barra, "Ctrl+V colar   ·   Ctrl+S salvar   ·   espaço capturar   ·   ← → fotos",
+        self.rotulo(barra, "Ctrl+V colar  ·  Ctrl+S salvar  ·  Ctrl+L laboratório  ·  espaço capturar  ·  ← → fotos  ·  F11 tela cheia",
                     "topo", "texto2", 9).pack(side="right", padx=(0, 28))
         # width=1 e expand: um nome de arquivo ou URL comprida é cortado em vez de alargar a janela,
         # e os atalhos à direita continuam visíveis em telas estreitas.
         self.nome_arquivo = self.rotulo(barra, "Nenhuma imagem", "topo", width=1, anchor="w")
         self.nome_arquivo.pack(side="left", fill="x", expand=True)
+
+    def texto_filtro(self) -> None:
+        nome = self.preset.get()
+        self.botao_filtro.config(text=f"◐  Filtro: {nome}  ▾",
+                                 style="Accent.TButton" if sv_ttk and nome != "Nenhum" else "TButton")
+        self.dica_filtro.texto = (f"Filtro de entrada (aplicado à foto e a cada quadro da câmera, antes da "
+                                  f"análise). {nome}: {F.PRESETS[nome][1]}")
+
+    def abrir_menu_filtro(self) -> None:
+        b = self.botao_filtro
+        self.menu_filtro.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+
+    def definir_imagem(self, bruta: np.ndarray) -> None:
+        """Guarda a imagem como veio e a versão com o filtro de entrada, que é a analisada."""
+        self.bruta = bruta
+        t0 = time.perf_counter()
+        self.img = F.aplicar_preset(self.preset.get(), bruta)
+        self.t_filtro = (time.perf_counter() - t0) * 1000
+
+    def mudar_filtro(self) -> None:
+        self.texto_filtro()
+        if self.bruta is not None:
+            self.definir_imagem(self.bruta)
+            if self.camera is None:  # com a câmera, o próximo quadro já vem filtrado
+                self.atualizar()
+
+    def alternar_etapas(self) -> None:
+        """Mostrar ou esconder as etapas não refaz a análise: elas já foram calculadas."""
+        if self.ultima_exibicao is None or (self.mostrar_etapas.get() and self.seg is None and not any(
+                it.seg is not None for it in self.itens)):
+            self.atualizar()  # nada segmentado ainda (ex.: "Destacar objeto" estava desligado)
+            return
+        self.seg_miniaturas = None
+        self.mostrar_miniaturas()
+
+    def abrir_laboratorio(self) -> None:
+        if self.laboratorio is not None and self.laboratorio.jan.winfo_exists():
+            self.laboratorio.jan.deiconify()
+            self.laboratorio.jan.lift()
+            self.laboratorio.jan.focus_force()
+            return
+        self.laboratorio = Laboratorio(self)
 
     def texto_tema(self) -> None:
         self.botao_tema.config(text="☀  Tema claro" if self.tema == "escuro" else "☾  Tema escuro")
@@ -610,9 +1000,12 @@ class App:
         if sv_ttk is not None:
             sv_ttk.set_theme(self.P["sv"])
         self.configurar_estilos()
+        self.pintados = [(w, p) for w, p in self.pintados if w.winfo_exists()]  # janelas já fechadas
         for w, papeis in self.pintados:
             w.configure(**{k: self.P[v] for k, v in papeis.items()})
         self.texto_tema()
+        if self.laboratorio is not None:
+            self.laboratorio.processar()  # o histograma é desenhado com as cores do tema
         self.seg_miniaturas = None
         if self.ultima_exibicao is not None:
             self.exibir(*self.ultima_exibicao)
@@ -672,7 +1065,7 @@ class App:
                 return
         elif isinstance(conteudo, Image.Image):
             self.desligar_camera()
-            self.img = cv2.cvtColor(np.asarray(conteudo.convert("RGB")), cv2.COLOR_RGB2BGR)
+            self.definir_imagem(cv2.cvtColor(np.asarray(conteudo.convert("RGB")), cv2.COLOR_RGB2BGR))
             self.arquivos, self.indice = [], -1
             self.nome_arquivo.config(text=f"Imagem colada  ·  {conteudo.width} x {conteudo.height}")
             self.atualizar()
@@ -690,7 +1083,7 @@ class App:
         if img is None:
             messagebox.showerror("Recicla.ai", f"Não consegui abrir:\n{caminho}")
             return
-        self.img = img
+        self.definir_imagem(img)
         pos = f"  ({self.indice + 1}/{len(self.arquivos)})" if self.arquivos else ""
         self.nome_arquivo.config(text=f"{caminho.name}{pos}  ·  {img.shape[1]} x {img.shape[0]}")
         self.atualizar()
@@ -722,10 +1115,13 @@ class App:
         self.raiz.focus_set()
         self.arquivos, self.indice = [], -1
         self.seg, self.itens, self.media, self.media_geral, self.ultimo_quadro = None, [], None, None, 0
+        self.recentes.clear()
+        self.historico_fps.clear()
         self.tempos_pesada, self.t_quadro, self.fps = {}, None, 0.0
         self.geracao += 1
         self.botao_camera.config(text="Parar vídeo" if self.camera.arquivo else "Desligar câmera")
         self.botao_capturar.state(["!disabled"])
+        self.analisando.place_forget()
         self.nome_arquivo.config(text=f"●  {Path(fonte_video).name} (vídeo)" if self.camera.arquivo
                                  else f"●  Câmera {fonte_video} ao vivo")
         self.quadro_camera()
@@ -744,11 +1140,19 @@ class App:
         self.botao_capturar.state(["disabled"])
 
     def capturar(self) -> None:
-        """Congela o quadro atual e o analisa como foto: análise completa e sem média."""
+        """Congela o quadro mais nítido dos últimos (variância do Laplaciano) e o analisa como foto:
+        análise completa e sem média. Evita capturar justo um quadro tremido."""
         if self.camera is None or self.img is None:
             return
         self.desligar_camera()
-        self.nome_arquivo.config(text=f"Quadro capturado ({time.strftime('%H:%M:%S')})")
+        if self.recentes:
+            nit, melhor = max(self.recentes, key=lambda q: q[0])
+            self.definir_imagem(melhor)
+            extra = f"o mais nítido dos últimos {len(self.recentes)}, nitidez {nit:.0f}"
+        else:
+            extra = "quadro atual"
+        self.recentes.clear()
+        self.nome_arquivo.config(text=f"Quadro capturado ({time.strftime('%H:%M:%S')}, {extra})")
         self.atualizar()
 
     def quadro_camera(self) -> None:
@@ -764,7 +1168,8 @@ class App:
         quadro, contador = cam.ler()
         if quadro is not None and contador != self.ultimo_quadro:
             self.ultimo_quadro = contador
-            self.img = quadro
+            self.definir_imagem(quadro)
+            self.recentes.append((F.nitidez(quadro), quadro))
             self.atualizar(ao_vivo=True)
         self.agendado_camera = self.raiz.after(10, self.quadro_camera)
 
@@ -795,32 +1200,74 @@ class App:
             return
         if self.camera is not None and not ao_vivo:
             return  # com a câmera ligada, o próximo quadro já usa as opções novas
+        if not ao_vivo:
+            self.analisar_foto(frac)
+            return
+        if self.trabalho is not None and not self.trabalho.done():
+            return  # a análise de uma foto ainda usa as redes: este quadro espera o próximo
         try:
-            if not ao_vivo:
-                self.raiz.config(cursor="watch")
-                self.raiz.update_idletasks()
             self.analisar(frac, ao_vivo)
         except Exception as e:  # entrada inesperada: avisa em vez de deixar a tela pela metade
-            if ao_vivo:
-                self.nome_arquivo.config(text=f"Erro ao analisar o quadro: {e}")
-            else:
-                messagebox.showerror("Recicla.ai", f"Não consegui analisar esta imagem:\n{e}")
-        finally:
-            if not ao_vivo:
-                self.raiz.config(cursor="")
+            self.nome_arquivo.config(text=f"Erro ao analisar o quadro: {e}")
+
+    def analisar_foto(self, frac: float) -> None:
+        """Analisa a foto numa thread de trabalho: a janela continua respondendo, com um aviso
+        "Analisando…" sobre a imagem. Se outra análise for pedida no meio, o resultado desta é
+        descartado (vale a mais nova)."""
+        self.geracao_foto += 1
+        geracao, img = self.geracao_foto, self.img
+        metodo, destacar = METODOS[self.metodo.get()], self.destacar.get()
+        detector = self.det if self.varios.get() else None
+        self.analisando.place(relx=0.012, rely=0.02, anchor="nw")
+        self.analisando.lift()
+
+        def tarefa():
+            t0 = time.perf_counter()
+            area = recorte_central(img, frac)
+            probs = self.clf.probabilidades(area)
+            p_geral = self.geral.probabilidades(area) if self.geral else None
+            t_clf = (time.perf_counter() - t0) * 1000
+            decisao = decidir(probs, self.clf.nomes, p_geral)
+            pesada = analise_pesada(img, frac, metodo, detector, self.clf, self.geral, destacar, decisao)
+            return geracao, probs, t_clf, decisao, (F.nitidez(area), F.brilho(area)), pesada
+
+        self.trabalho = self.analisador.submit(tarefa)
+        self.raiz.after(15, self.receber_foto, self.trabalho)
+
+    def receber_foto(self, trabalho) -> None:
+        if not trabalho.done():
+            self.raiz.after(15, self.receber_foto, trabalho)
+            return
+        try:
+            geracao, probs, t_clf, decisao, qualidade, (itens, seg, tempos) = trabalho.result()
+        except Exception as e:  # entrada inesperada: avisa em vez de deixar a tela pela metade
+            self.analisando.place_forget()
+            messagebox.showerror("Recicla.ai", f"Não consegui analisar esta imagem:\n{e}")
+            return
+        if geracao != self.geracao_foto or self.camera is not None:
+            return  # já foi pedida outra análise (ou a câmera ligou)
+        self.analisando.place_forget()
+        self.decisao, self.qualidade = decisao, qualidade
+        self.previsao = (decisao.classe, decisao.confianca)
+        self.itens, self.seg, self.tempos_pesada, self.item_sel = itens, seg, tempos, None
+        self.exibir(probs, t_clf, False)
 
     def analisar(self, frac: float, ao_vivo: bool) -> None:
-        """Classifica a área analisada, procura os itens, segmenta e atualiza a tela."""
+        """Quadro da câmera: classifica a área analisada e manda detecção e segmentação para a
+        thread de fundo (as fotos passam por analisar_foto)."""
         if ao_vivo:
             agora = time.perf_counter()
             if self.t_quadro is not None:
                 inst = 1 / max(agora - self.t_quadro, 1e-3)
                 self.fps = inst if self.fps == 0 else 0.9 * self.fps + 0.1 * inst
+                self.historico_fps.append(self.fps)
             self.t_quadro = agora
 
         t0 = time.perf_counter()
         area = recorte_central(self.img, frac)
         probs = self.clf.probabilidades(area)
+        if not ao_vivo:
+            self.qualidade = (F.nitidez(area), F.brilho(area))
         p_geral = self.geral.probabilidades(area) if self.geral else None
         t_clf = (time.perf_counter() - t0) * 1000
         if ao_vivo:
@@ -831,6 +1278,7 @@ class App:
                                     SUAVIZACAO * p_geral + (1 - SUAVIZACAO) * self.media_geral)
                 p_geral = self.media_geral
         self.decisao = decidir(probs, self.clf.nomes, p_geral)
+        self.item_sel = None  # análise nova: os itens podem ser outros
         self.previsao = (self.decisao.classe, self.decisao.confianca)
 
         metodo = METODOS[self.metodo.get()]
@@ -935,6 +1383,11 @@ class App:
                      "analisada. Rejeitos (papel higiênico, fralda, guardanapo sujo) não são "
                      "recicláveis: vão no lixo comum.")
             self.titulo_prob.config(text="CLASSIFICADOR DA EQUIPE")
+        nit, bri = self.qualidade
+        problemas = ([f"A foto parece tremida ou desfocada (nitidez {nit:.0f}): segure firme ou aproxime."]
+                     if nit < NITIDEZ_MIN else []) + (
+            [f"A foto está escura (brilho {bri:.0f} de 255): acenda a luz."] if bri < BRILHO_MIN else [])
+        aviso = "\n\n".join([a for a in (aviso, *problemas) if a])
         if ao_vivo:
             aviso = ""  # ao vivo ele piscaria e faria o painel pular; a faixa já diz "baixa"
         self.pintar_faixa(cor, icone_txt, titulo, sub)
@@ -948,25 +1401,114 @@ class App:
             self.desenhar_lista()
         self.aviso_seg.config(text="Objeto não localizado; classificação feita na área analisada."
                               if not self.itens and self.seg is not None and self.seg.contorno is None else "")
-        linhas = [f"{k}: {v:.0f} ms" for k, v in self.tempos_pesada.items()]
-        linhas.append(f"Classificação: {t_clf:.1f} ms")
-        if ao_vivo and self.fps:
-            linhas.append(f"Vídeo: {self.fps:.0f} quadros/s")
-        self.tempos.config(text="\n".join(linhas))
+        self.desenhar_desempenho(t_clf, ao_vivo)
+        com_medidas = self.mostrar_medidas()
         visiveis = ([self.cartao_aviso] if aviso else []) + ([self.cartao_itens] if self.itens else []) + [
-            self.cartao_descarte, self.cartao_prob, self.cartao_tempos]
+            self.cartao_descarte, self.cartao_prob] + ([self.cartao_medidas] if com_medidas else []) + [
+            self.cartao_tempos]
         self.mostrar_cartoes(visiveis)
         self.mostrar()
         self.mostrar_miniaturas()
+
+    def mostrar_medidas(self) -> bool:
+        """Cartão com as medidas do objeto (o mesmo das etapas). Devolve se há o que mostrar."""
+        item = self.item_escolhido() or next((it for it in self.itens if it.seg is not None), None)
+        seg = item.seg if item else self.seg
+        if seg is None or not seg.medidas:
+            return False
+        m = seg.medidas
+
+        def n(v: float, casas: int = 0) -> str:  # padrão brasileiro: 12.345,67
+            return f"{v:,.{casas}f}".replace(",", "§").replace(".", ",").replace("§", ".")
+
+        nome = item.nome if item and item.identificado else ""
+        self.cartao_medidas.titulo.config(text="MEDIDAS DO OBJETO" + (f"  ·  {nome.upper()}" if nome else ""))
+        linhas = []
+        if "area" in m:
+            linhas += [f"Área: {n(m['area'])} px²  ·  perímetro: {n(m['perimetro'])} px",
+                       f"Circularidade: {n(m['circularidade'], 2)}  (1 = círculo)",
+                       f"Solidez: {n(m['solidez'], 2)}  (1 = sem reentrâncias)",
+                       f"Proporção: {n(m['proporcao'], 1)} : 1  ·  inclinação: {m['angulo']:.0f}°"]
+        else:
+            linhas.append("Objeto não localizado.")
+        linhas.append(f"Imagem: brilho {m['brilho']:.0f}/255  ·  nitidez {m['nitidez']:.0f}"
+                      + ("  ·  realçada (CLAHE)" if seg.realcada else ""))
+        if m.get("cores"):
+            linhas.append("Cores dominantes (k-means):")
+        self.medidas_txt.config(text="\n".join(linhas))
+        c = self.paleta
+        c.delete("all")
+        cores = m.get("cores") or []
+        c.config(height=26 if cores else 1)
+        x, largura = 0.0, int(c.cget("width"))
+        for (b, g, r), frac in cores:
+            x1 = x + largura * frac
+            c.create_rectangle(x, 2, x1, 24, fill=f"#{r:02x}{g:02x}{b:02x}", outline=self.P["cartao"], width=2)
+            if x1 - x > 34:
+                claro = 0.299 * r + 0.587 * g + 0.114 * b > 140
+                c.create_text((x + x1) / 2, 13, text=f"{frac:.0%}", fill="#111" if claro else "#fff",
+                              font=(FONTE, 8, "bold"))
+            x = x1
+        return True
 
     def texto_geral(self) -> str:
         """O que o classificador geral achou da área analisada (aparece abaixo das barras)."""
         d = self.decisao
         if d.fonte == "geral":
-            objeto = d.nome.lower() if d.nome else ("um alimento" if d.classe == "organico" else "uma embalagem")
+            objeto = d.nome.lower() if d.nome else {"organico": "um alimento", "reciclavel": "uma embalagem",
+                                                    "rejeito": "um rejeito"}[d.classe]
             return f"Classificador geral (ImageNet): reconheceu {objeto} ({d.confianca:.0%}); a resposta vem dele."
-        return ("Classificador geral (ImageNet): nenhum alimento ou embalagem com segurança; vale o "
+        return ("Classificador geral (ImageNet): nenhum alimento, embalagem ou rejeito com segurança; vale o "
                 "classificador da equipe.")
+
+    def desenhar_desempenho(self, t_clf: float, ao_vivo: bool) -> None:
+        """Barras com o tempo de cada etapa e, com a câmera, a curva de quadros por segundo."""
+        P, c = self.P, self.grafico
+        largura = int(c.cget("width"))
+        c.delete("all")
+        cores = ("#4cc2ff", "#f2b705", "#2ecc71", "#c77dff")
+        etapas = ([("Filtro de entrada", self.t_filtro)] if self.preset.get() != "Nenhum" else []) + [
+            ("Classificadores", t_clf)] + list(self.tempos_pesada.items())
+        maximo = max([v for _, v in etapas] + [1.0])
+        x0, x1, y = 120, largura - 58, 10
+        for (nome, v), cor in zip(etapas, cores):
+            nome = nome.replace("Detecção de itens", "Detecção").replace("Filtro de entrada", "Filtro")
+            c.create_text(0, y, text=nome, anchor="w", fill=P["texto2"], font=(FONTE, 9))
+            retangulo_arredondado(c, x0, y - 5, x1, y + 5, 5, fill=P["trilho"], outline="")
+            retangulo_arredondado(c, x0, y - 5, x0 + max(10.0, (x1 - x0) * v / maximo), y + 5, 5, fill=cor, outline="")
+            c.create_text(largura, y, text=f"{v:.0f} ms" if v >= 10 else f"{v:.1f} ms", anchor="e",
+                          fill=P["texto"], font=(FONTE, 9, "bold"))
+            y += 22
+        if ao_vivo and len(self.historico_fps) > 1:
+            fps, alto = list(self.historico_fps), 42
+            topo = max(max(fps), 1.0)
+            y += 4
+            c.create_text(0, y + 12, text="Quadros/s", anchor="w", fill=P["texto2"], font=(FONTE, 9))
+            c.create_text(0, y + 30, text=f"{fps[-1]:.0f}  (máx. {topo:.0f})", anchor="w", fill=P["texto"],
+                          font=(FONTE, 9, "bold"))
+            c.create_rectangle(x0, y, largura, y + alto, outline=P["trilho"])
+            passo = (largura - x0) / (self.historico_fps.maxlen - 1)
+            pontos = [v for i, f in enumerate(fps) for v in (x0 + i * passo, y + alto - 3 - (alto - 6) * f / topo)]
+            c.create_line(*pontos, fill="#2ecc71", width=2)
+            y += alto + 4
+        c.config(height=y)
+
+    def item_escolhido(self) -> Item | None:
+        """Item clicado na lista (destacado na imagem), se ainda existir."""
+        k = self.item_sel
+        return self.itens[k] if k is not None and 0 <= k < len(self.itens) else None
+
+    def clicar_lista(self, evento: tk.Event) -> None:
+        """Clique num item da lista: destaca na imagem e mostra as etapas e medidas dele."""
+        if self.camera is not None or not self.itens:
+            return  # ao vivo os itens mudam a cada quadro
+        k = int(evento.y // 32)
+        if k >= min(len(self.itens), 6):
+            return
+        self.item_sel = None if self.item_sel == k else k
+        self.seg_miniaturas = None
+        if self.ultima_exibicao is not None:
+            self.exibir(*self.ultima_exibicao)
 
     def desenhar_lista(self) -> None:
         """Uma linha por item: bolinha na cor da classe, nome e uma etiqueta com classe e confiança."""
@@ -976,6 +1518,8 @@ class App:
         linhas = self.itens[:maximo]
         for k, it in enumerate(linhas):
             y = 16 + 32 * k
+            if k == self.item_sel:
+                retangulo_arredondado(c, 0, y - 15, largura, y + 15, 8, fill=P["borda"], outline="")
             cor = CORES[it.classe]
             c.create_oval(2, y - 6, 14, y + 6, fill=cor, outline="")
             if it.identificado:
@@ -1098,8 +1642,20 @@ class App:
             cv2.rectangle(rgb, (x, y), (x + cw, y + ch), (255, 255, 255), espessura)
 
         rotulos = []
+        escolhido = self.item_escolhido()
+        if escolhido is not None:  # holofote: escurece tudo fora do item clicado na lista
+            regiao = np.zeros(rgb.shape[:2], np.uint8)
+            if escolhido.seg is not None and escolhido.seg.contorno is not None:
+                cv2.fillPoly(regiao, [np.round(escolhido.seg.contorno * escala).astype(np.int32)], 255)
+            else:
+                bx, by, bw, bh = (int(v * escala) for v in escolhido.caixa)
+                regiao[by:by + bh, bx:bx + bw] = 255
+            regiao = cv2.dilate(regiao, None, iterations=max(2, espessura * 2))
+            rgb = np.where(regiao[..., None] > 0, rgb, (rgb * 0.3).astype(np.uint8))
         if self.itens:
             for it in self.itens:
+                if escolhido is not None and it is not escolhido:
+                    continue
                 cor = hex_para_rgb(CORES[it.classe])
                 bx, by, bw, bh = (int(v * escala) for v in it.caixa)
                 if it.seg is not None and it.seg.contorno is not None:
@@ -1147,7 +1703,7 @@ class App:
         d.text((x + 8 - esq, y + 5 - topo), texto, font=f, fill=(255, 255, 255))
 
     def mostrar_miniaturas(self) -> None:
-        item = next((it for it in self.itens if it.seg is not None), None)
+        item = self.item_escolhido() or next((it for it in self.itens if it.seg is not None), None)
         seg = item.seg if item else self.seg
         if not (self.mostrar_etapas.get() and seg is not None):
             self.etapas.grid_remove()
@@ -1156,19 +1712,24 @@ class App:
         if seg is self.seg_miniaturas:
             return  # na câmera, as etapas só mudam quando chega uma segmentação nova
         self.seg_miniaturas = seg
-        self.titulo_etapas.config(text="Etapas da segmentação" + (f"  ·  {item.nome}" if item else ""))
-        nomes = ["1. Original (reduzida)", "2. Filtro bilateral", f"3. Máscara ({self.metodo.get()} + morfologia)",
-                 "4. Maior contorno"]
+        self.titulo_etapas.config(text="Etapas da segmentação" + (f"  ·  {item.nome}" if item else "") +
+                                  "  ·  o Laboratório de PDI (Ctrl+L) mostra cada técnica com parâmetros")
+        nomes = [n.format(metodo=self.metodo.get()) for n in NOMES_ETAPAS]
+        if not seg.realcada:
+            nomes[1] = "2. CLAHE: não precisou\n(imagem clara)"
+        # Oito miniaturas numa linha, no tamanho que couber na largura do visor.
+        larg = max(70, min(MINIATURA[0], (self.area.winfo_width() - 8 * 18) // 8))
+        tam = (larg, int(larg * MINIATURA[1] / MINIATURA[0]))
         self.fotos_etapas = []
         for (rotulo_img, rotulo_txt), etapa, nome in zip(self.miniaturas, seg.etapas.values(), nomes):
             h, w = etapa.shape[:2]
-            escala = min(MINIATURA[0] / w, MINIATURA[1] / h)
+            escala = min(tam[0] / w, tam[1] / h)
             mini = cv2.resize(cv2.cvtColor(etapa, cv2.COLOR_BGR2RGB),
                               (max(1, round(w * escala)), max(1, round(h * escala))), interpolation=cv2.INTER_AREA)
             foto = ImageTk.PhotoImage(Image.fromarray(mini))
             self.fotos_etapas.append(foto)
             rotulo_img.config(image=foto)
-            rotulo_txt.config(text=nome)
+            rotulo_txt.config(text=nome, wraplength=tam[0])
         self.etapas.grid()
 
 
