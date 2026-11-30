@@ -138,7 +138,7 @@ def segmentar(img_bgr: np.ndarray, retangulo: tuple[int, int, int, int] | None =
     desenho = img_r.copy()
     contorno = bbox = None
     if maior is not None:
-        cv2.drawContours(desenho, [maior], -1, (255, 255, 255), 2)
+        cv2.drawContours(desenho, [maior], -1, (0, 220, 0), 2)  # verde: aparece em fundo claro e escuro
         contorno = np.round(maior / escala).astype(np.int32)
         contorno[..., 0] = np.clip(contorno[..., 0], 0, w0 - 1)
         contorno[..., 1] = np.clip(contorno[..., 1], 0, h0 - 1)
@@ -154,3 +154,23 @@ def segmentar(img_bgr: np.ndarray, retangulo: tuple[int, int, int, int] | None =
     }
     return Segmentacao(mascara_original, contorno, bbox, etapas,
                        (time.perf_counter() - inicio) * 1000)
+
+
+def segmentar_caixa(img_bgr: np.ndarray, caixa: tuple[int, int, int, int], metodo: str = "grabcut",
+                    margem: float = 0.10) -> Segmentacao:
+    """Segmenta o objeto dentro de uma caixa (x, y, w, h), por exemplo a de um detector.
+
+    É o uso clássico do GrabCut: o retângulo vem pronto. Trabalha num recorte com margem em volta
+    da caixa (mais rápido e com mais detalhe que a imagem inteira); contorno e bbox voltam nas
+    coordenadas da imagem original, e a máscara fica nas coordenadas do recorte.
+    """
+    x, y, w, h = caixa
+    mx, my = round(w * margem), round(h * margem)
+    x0, y0 = max(0, x - mx), max(0, y - my)
+    x1, y1 = min(img_bgr.shape[1], x + w + mx), min(img_bgr.shape[0], y + h + my)
+    seg = segmentar(img_bgr[y0:y1, x0:x1], (x - x0, y - y0, w, h), metodo)
+    if seg.contorno is not None:
+        seg.contorno = seg.contorno + np.array([x0, y0], np.int32)
+        bx, by, bw, bh = seg.bbox
+        seg.bbox = (bx + x0, by + y0, bw, bh)
+    return seg
