@@ -17,7 +17,8 @@ env/
 /datasets/
 /data/
 
-# Modelos e pesos, exceto os que o app usa (o classificador da equipe e o detector COCO)
+# Modelos e pesos, exceto os que o app usa (classificador da equipe, detector Open Images V7 e
+# classificador geral ImageNet)
 models/*
 !models/.gitkeep
 *.pt
@@ -25,6 +26,7 @@ models/*
 *.onnx
 !models/binario.onnx
 !models/detector.onnx
+!models/geral.onnx
 
 # Saídas
 outputs/

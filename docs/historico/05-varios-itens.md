@@ -79,6 +79,40 @@ Fotos recortadas de prints do app (por isso algumas têm contornos desenhados po
 | Peru assado numa travessa | "Sanduíche" 0,51 (errado) | "Comida" 0,23, abaixo do limite: **Não identificado · Orgânico 99%** |
 | Centro de uma foto de casca de banana | "Não identificado" | nenhum item: vale o classificador na imagem (orgânico) |
 
+## Teste com fotos da internet
+
+Em 30/11/2026, para simular o professor testando com imagens dele, baixamos 63 fotos do
+Wikimedia Commons (3 por busca: "banana peel", "apple core", "food waste", "cardboard box", "PET
+bottle", "plastic bag", "tin can" etc.). Ficaram 40 que mostram de fato o resíduo buscado (as
+outras eram borboletas, diagramas, músicos...). Nenhuma etapa do projeto tinha visto essas fotos.
+Cada uma passou pelo caminho do app com a área em 100% e "Vários itens" ligado.
+
+| Grupo | Fotos | Certas | Em parte | Erradas |
+|---|---|---|---|---|
+| Orgânico (casca de banana, maçã, restos de comida, pão, cascas de laranja e de legumes, melancia) | 20 | 15 | 1 | 4 |
+| Reciclável (latas, caixa de papelão, papel amassado, pote de vidro, garrafa PET, sacola, copo plástico, jornal) | 17 | 15 | 1 | 1 |
+| Caixa de ovos com ovos (itens misturados) | 3 | 1 (os dois tipos) | 2 (só orgânico) | — |
+
+"Em parte": a classe certa aparece, mas junto com itens da outra classe (num prato de comida, um
+item "Não identificado" reciclável; numa pilha de latas, dois itens "Não identificados" como
+orgânico).
+
+Os erros vêm todos do classificador, nos casos em que o detector não reconhece o objeto:
+
+| Foto | O que o detector viu (nota) | Resposta |
+|---|---|---|
+| Casca de banana sobre fundo branco | "acessório de moda" (0,51) | Reciclável 100% |
+| Melancia com dois cortes, fundo branco | "bola" (0,15) | Reciclável 100% |
+| Melancia inteira, fundo escuro | "flor" (0,23), sem nome | Reciclável 100% |
+| Cascas de legumes dentro de uma sacola plástica | nada acima de 0,20 | Reciclável 97% (a sacola domina) |
+| Papel amassado verde-oliva (textura) | "planta" (0,69), fora da tabela | Orgânico 100% |
+
+É o ponto fraco já visto no [histórico 03](03-classificador-binario.md): orgânico sobre fundo
+liso tende a sair reciclável. A correção definitiva é retreinar o classificador com mais
+orgânicos fotografados em fundo branco ou liso; a que coube no prazo foi um classificador geral
+como segunda opinião, que corrigiu a casca de banana e a melancia com cortes (ver
+[histórico 06](06-classificador-geral.md)).
+
 ## Desempenho (CPU, i7-12700H)
 
 | Etapa | Tempo |

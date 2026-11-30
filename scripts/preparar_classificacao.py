@@ -15,8 +15,10 @@ Fontes:
        papel, plastico, vidro, metal, organico (ex.: combinado-v1, gerado por
        scripts/combinar_datasets.py), com margem em volta. Cada recorte fica no mesmo split
        da imagem de origem.
+    5. --extra: pastas com subpastas organico/ e reciclavel/, para cobrir pontos fracos (ex.:
+       fotos do Fruits-360, frutas e legumes em fundo branco; ver docs/historico/07-retreino.md).
 
-Passos das fontes 1 a 3 (juntas):
+Passos das fontes 1, 2, 3 e 5 (juntas):
     - remove quase duplicadas (pHash DCT de 64 bits, Hamming <= 6, incluindo giros e
       espelhamentos; mesmas funções de scripts/preparar_dataset.py);
     - remove imagens quase iguais às de --excluir (para não vazar o teste);
@@ -70,6 +72,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--realwaste", type=Path, help="Pasta do RealWaste (arquivos <Classe>_<n>.jpg)")
     p.add_argument("--mendeley", type=Path, help="Pasta extraída do Waste Classification Dataset (Mendeley)")
     p.add_argument("--deteccao", type=Path, help="Dataset de detecção YOLO com as 5 classes do Recicla.ai")
+    p.add_argument("--extra", type=Path, nargs="*", default=[],
+                   help="Pastas com subpastas organico/ e reciclavel/ (ex.: Fruits-360, orgânicos em fundo branco)")
     p.add_argument("--excluir", type=Path, nargs="*", default=[], help="Pastas de imagens de teste a manter fora")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--seed", type=int, default=42)
@@ -113,6 +117,11 @@ def coletar_web(args, stats: Counter) -> list[tuple[Path, str, str]]:
             fs = [f for d in args.mendeley.rglob(pasta) if d.is_dir() for f in listar(d)]
             stats[f"md: {pasta} -> {classe}"] = len(fs)
             itens += [(f, classe, "md") for f in fs]
+    for pasta in args.extra:
+        for classe in CLASSES:
+            fs = listar(pasta / classe) if (pasta / classe).is_dir() else []
+            stats[f"ex: {pasta.name}/{classe}"] = len(fs)
+            itens += [(f, classe, "ex") for f in fs]
     return itens
 
 

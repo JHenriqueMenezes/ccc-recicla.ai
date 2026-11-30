@@ -1,17 +1,19 @@
-"""Recicla.ai: diz se cada resíduo da imagem é orgânico ou reciclável (foto, vídeo ou câmera).
+"""Recicla.ai: diz se cada resíduo da imagem é orgânico, reciclável ou rejeito (foto, vídeo ou câmera).
 
 Uso:
     python scripts/app.py
     python scripts/app.py --camera 0                                  # já abre com a webcam
     python scripts/app.py --camera http://IP_DO_CELULAR:4747/video    # DroidCam
     python scripts/app.py --tema claro                                # tema claro (bom em projetor)
-    python scripts/app.py --modelo outro.onnx --detector outro_detector.onnx
+    python scripts/app.py --modelo outro.onnx --detector outro_detector.onnx --geral outro_geral.onnx
 
 "Abrir arquivo" abre fotos (e "‹" "›" percorrem a pasta) ou vídeos; "Colar" (Ctrl+V) usa uma
 imagem copiada; "Ligar câmera" classifica ao vivo e "Capturar" (espaço) congela o quadro.
 "Área analisada": fração central da imagem usada (100% = imagem inteira).
-"Vários itens": o detector (src/detector.py) localiza cada objeto conhecido e o classificador
-decide orgânico ou reciclável em cada um; sem objeto conhecido, vale a área analisada inteira.
+"Vários itens": o detector (src/detector.py) localiza cada objeto conhecido e os classificadores
+decidem orgânico ou reciclável em cada um; sem objeto conhecido, vale a área analisada inteira.
+Em toda decisão de classificador, o classificador geral (src/geral.py, ImageNet) vem primeiro: se
+ele reconhece um alimento ou uma embalagem, a categoria vem do objeto; senão, decide o da equipe.
 "Destacar objeto": contorno com GrabCut ou Otsu (src/segmentacao.py). É só visual.
 "Mostrar etapas": exibe as etapas da segmentação.
 """
@@ -39,6 +41,7 @@ RAIZ = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RAIZ))
 from src.classificador import Classificador  # noqa: E402
 from src.detector import Detector, Item, identificar  # noqa: E402
+from src.geral import ClassificadorGeral, Decisao, decidir  # noqa: E402
 from src.segmentacao import Segmentacao, segmentar, segmentar_caixa  # noqa: E402
 
 EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
@@ -125,23 +128,34 @@ def recorte_central(img: np.ndarray, frac: float) -> np.ndarray:
     return img[y:y + h, x:x + w]
 
 
-def analise_pesada(img: np.ndarray, frac: float, metodo: str, detector: Detector | None,
-                   clf: Classificador, destacar: bool,
-                   probs: np.ndarray) -> tuple[list[Item], Segmentacao | None, dict]:
-    """Itens (detector + classificador) e contornos. Sem itens, segmenta o objeto principal.
+def contorna_pessoa(seg: Segmentacao, pessoas: list[tuple[int, int, int, int]]) -> bool:
+    """O contorno da área toda engoliu uma pessoa (cobre 40% ou mais da caixa dela)? Aí ele não
+    mostra o objeto, e o rótulo em cima dele pareceria dizer que a pessoa é orgânica."""
+    for x, y, w, h in pessoas:
+        if w * h and np.count_nonzero(seg.mascara[y:y + h, x:x + w]) >= 0.4 * w * h:
+            return True
+    return False
 
-    `probs`: probabilidades da área analisada, as mesmas que o painel mostra.
+
+def analise_pesada(img: np.ndarray, frac: float, metodo: str, detector: Detector | None,
+                   clf: Classificador, geral: ClassificadorGeral | None, destacar: bool,
+                   toda: Decisao) -> tuple[list[Item], Segmentacao | None, dict]:
+    """Itens (detector + classificadores) e contornos. Sem itens, segmenta o objeto principal.
+
+    `toda`: decisão para a área analisada, a mesma que o painel mostra.
     Devolve (itens, segmentação do objeto principal, tempos em ms).
     """
     tempos = {}
     x, y, _, _ = retangulo_central(img, frac)
     itens: list[Item] = []
+    pessoas: list[tuple[int, int, int, int]] = []
     if detector is not None:
         t0 = time.perf_counter()
-        itens = identificar(recorte_central(img, frac), detector, clf, probs)
+        itens, pessoas = identificar(recorte_central(img, frac), detector, clf, geral, toda)
         for it in itens:  # caixas de volta para as coordenadas da imagem inteira
             bx, by, bw, bh = it.caixa
             it.caixa = (bx + x, by + y, bw, bh)
+        pessoas = [(px + x, py + y, pw, ph) for px, py, pw, ph in pessoas]
         tempos["Detecção de itens"] = (time.perf_counter() - t0) * 1000
     seg = None
     if destacar:
@@ -151,6 +165,8 @@ def analise_pesada(img: np.ndarray, frac: float, metodo: str, detector: Detector
                 it.seg = segmentar_caixa(img, it.caixa, metodo)
         else:
             seg = segmentar(img, retangulo_central(img, frac) if frac < 1 else None, metodo)
+            if seg.contorno is not None and contorna_pessoa(seg, pessoas):
+                seg.contorno = seg.bbox = None  # vale como "objeto não localizado"
         tempos["Segmentação"] = (time.perf_counter() - t0) * 1000
     return itens, seg, tempos
 
@@ -244,15 +260,19 @@ class Camera:
 
 class App:
     def __init__(self, raiz: tk.Tk, modelo: str, detector: str | None = None, camera: str = "0",
-                 tema: str = "escuro"):
+                 tema: str = "escuro", geral: str | None = None):
         self.raiz = raiz
-        self.modelo, self.caminho_detector = modelo, detector
+        self.modelo, self.caminho_detector, self.caminho_geral = modelo, detector, geral
         self.clf = Classificador(modelo)
         self.det = Detector(detector) if detector else None
+        self.geral = ClassificadorGeral(geral) if geral else None
         # A thread da câmera usa instâncias próprias (a mesma rede não pode rodar em duas threads),
         # carregadas só quando a câmera liga pela primeira vez: o app abre mais rápido.
         self.clf_fundo: Classificador | None = None
         self.det_fundo: Detector | None = None
+        self.geral_fundo: ClassificadorGeral | None = None
+        self.decisao: Decisao | None = None
+        self.media_geral: np.ndarray | None = None
 
         self.img: np.ndarray | None = None
         self.seg: Segmentacao | None = None
@@ -287,7 +307,7 @@ class App:
         self.configurar_estilos()
 
         raiz.title("Recicla.ai")
-        raiz.minsize(1150, 740)
+        raiz.minsize(980, 600)  # cabe em 1024 x 768 e 1280 x 720, resoluções comuns de projetor
         try:
             raiz.state("zoomed")
         except tk.TclError:
@@ -352,18 +372,32 @@ class App:
         topo = self.pintar(tk.Frame(self.raiz, padx=18, pady=10), bg="topo")
         topo.grid(row=0, column=0, columnspan=2, sticky="ew")
         self.icone_topo = ImageTk.PhotoImage(icone(40))
-        self.pintar(tk.Label(topo, image=self.icone_topo, bd=0), bg="topo").pack(side="left")
-        self.rotulo(topo, "Recicla.ai", "topo", tamanho=20, negrito=True).pack(side="left", padx=(10, 0))
-        self.rotulo(topo, "Orgânico, reciclável ou rejeito? Separação de resíduos com visão computacional",
-                    "topo", "texto2", 11).pack(side="left", padx=(14, 0), pady=(6, 0))
+        icone_lbl = self.pintar(tk.Label(topo, image=self.icone_topo, bd=0), bg="topo")
+        icone_lbl.pack(side="left")
+        nome = self.rotulo(topo, "Recicla.ai", "topo", tamanho=20, negrito=True)
+        nome.pack(side="left", padx=(10, 0))
+        subtitulo = self.rotulo(topo, "Orgânico, reciclável ou rejeito? Separação de resíduos com visão "
+                                "computacional", "topo", "texto2", 11)
+        subtitulo.pack(side="left", padx=(14, 0), pady=(6, 0))
         self.botao_tema = self.botao(topo, "", self.alternar_tema)
         self.botao_tema.pack(side="right")
         Dica(self.botao_tema, "Troca entre o tema escuro e o claro (o claro costuma ler melhor em projetor).")
         self.texto_tema()
-        modelos = "Classificador + detector" if self.det else "Classificador"
-        self.rotulo(topo, f"{modelos}  ·  OpenCV {cv2.__version__} (cv2.dnn)  ·  CPU", "topo", "texto2",
-                    10).pack(side="right", padx=(0, 16), pady=(4, 0))
+        modelos = " + ".join(["Classificador da equipe"] + (["geral"] if self.geral else []) +
+                             (["detector"] if self.det else []))
+        info = self.rotulo(topo, f"{modelos}  ·  OpenCV {cv2.__version__} (cv2.dnn)  ·  CPU", "topo", "texto2", 10)
+        info.pack(side="right", padx=(0, 16), pady=(4, 0))
         self.pintar(tk.Frame(self.raiz, height=1), bg="borda").grid(row=0, column=0, columnspan=2, sticky="sew")
+
+        def ajustar(evento: tk.Event) -> None:
+            # Em telas estreitas (projetor em 1024 x 768) o subtítulo sai, para não cobrir o resto.
+            fixos = sum(w.winfo_reqwidth() for w in (icone_lbl, nome, info, self.botao_tema)) + 90
+            cabe = evento.width >= fixos + subtitulo.winfo_reqwidth()
+            if cabe and not subtitulo.winfo_manager():
+                subtitulo.pack(side="left", padx=(14, 0), pady=(6, 0), after=nome)
+            elif not cabe and subtitulo.winfo_manager():
+                subtitulo.pack_forget()
+        topo.bind("<Configure>", ajustar)
 
     def construir_barras(self, camera: str) -> None:
         entrada = ttk.Frame(self.raiz, padding=(16, 12, 16, 4))
@@ -384,10 +418,10 @@ class App:
                 "Foto anterior da mesma pasta (seta para a esquerda).", padx=(12, 0))
         colocar(self.botao(entrada, "›", lambda: self.navegar(1), width=3),
                 "Próxima foto da mesma pasta (seta para a direita).", padx=(4, 0))
-        ttk.Separator(entrada, orient="vertical").pack(side="left", fill="y", padx=16, pady=2)
+        ttk.Separator(entrada, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
         ttk.Label(entrada, text="Câmera", style="Fundo.TLabel").pack(side="left")
         self.fonte_camera = tk.StringVar(value=camera)
-        campo = colocar(ttk.Entry(entrada, textvariable=self.fonte_camera, width=28),
+        campo = colocar(ttk.Entry(entrada, textvariable=self.fonte_camera, width=16),
                         "0, 1... para webcams, ou a URL do vídeo do celular (DroidCam: "
                         "http://IP_DO_CELULAR:4747/video). Enter liga a câmera.", padx=8)
         campo.bind("<Return>", lambda _: self.alternar_camera())
@@ -396,7 +430,7 @@ class App:
         self.botao_capturar = colocar(self.botao(entrada, "Capturar  espaço", self.capturar),
                                       "Congela o quadro atual e o analisa como foto.", padx=(6, 0))
         self.botao_capturar.state(["disabled"])
-        ttk.Separator(entrada, orient="vertical").pack(side="left", fill="y", padx=16, pady=2)
+        ttk.Separator(entrada, orient="vertical").pack(side="left", fill="y", padx=10, pady=2)
         colocar(self.botao(entrada, "Salvar  Ctrl+S", self.salvar),
                 "Salva a imagem com os contornos e as etiquetas, na resolução original.")
 
@@ -406,10 +440,10 @@ class App:
                      "focar num objeto no centro, ignorando o fundo.")
         Dica(ttk.Label(opcoes, text="Área analisada", style="Fundo.TLabel"), dica_area).widget.pack(side="left")
         self.frac = tk.DoubleVar(value=1.0)
-        escala = ttk.Scale(opcoes, from_=0.3, to=1.0, variable=self.frac, length=170, takefocus=False,
+        escala = ttk.Scale(opcoes, from_=0.3, to=1.0, variable=self.frac, length=140, takefocus=False,
                            command=lambda _=None: self.atualizar_depois())
-        colocar(escala, dica_area, padx=(10, 8))
-        self.frac_txt = ttk.Label(opcoes, width=22, style="Fraco.TLabel")
+        colocar(escala, dica_area, padx=(8, 6))
+        self.frac_txt = ttk.Label(opcoes, width=19, style="Fraco.TLabel")
         self.frac_txt.pack(side="left")
         chave = "Switch.TCheckbutton" if sv_ttk else "TCheckbutton"
         self.varios = tk.BooleanVar(value=self.det is not None)
@@ -426,7 +460,7 @@ class App:
                                 command=self.atualizar, takefocus=False),
                 "Desenha o contorno de cada objeto com segmentação clássica (filtro bilateral, "
                 "GrabCut ou Otsu, morfologia, contornos). É só visual: não muda a classificação.",
-                padx=(18, 6))
+                padx=(12, 6))
         self.metodo = tk.StringVar(value="GrabCut")
         combo = colocar(ttk.Combobox(opcoes, textvariable=self.metodo, values=list(METODOS),
                                      state="readonly", width=8, takefocus=False),
@@ -437,7 +471,7 @@ class App:
         colocar(ttk.Checkbutton(opcoes, text="Mostrar etapas", variable=self.mostrar_etapas, style=chave,
                                 command=self.atualizar, takefocus=False),
                 "Mostra as etapas da segmentação: imagem reduzida, filtro bilateral, máscara e "
-                "maior contorno.", padx=(18, 0))
+                "maior contorno.", padx=(12, 0))
 
     def construir_visor(self) -> None:
         # Ocupa o espaço que sobrar; a imagem acompanha o tamanho da janela.
@@ -448,8 +482,20 @@ class App:
         self.area.bind("<Configure>", self.ao_redimensionar)
 
     def construir_painel(self) -> None:
-        lado = ttk.Frame(self.raiz, width=LARGURA_PAINEL)
-        lado.grid(row=3, column=1, rowspan=2, sticky="n", padx=(8, 16))
+        # O painel rola: em telas baixas (projetor em 1280 x 720 ou 1024 x 768) os cartões não
+        # cabem na altura. A barra de rolagem só aparece quando falta espaço.
+        caixa = ttk.Frame(self.raiz)
+        caixa.grid(row=3, column=1, rowspan=2, sticky="ns", padx=(8, 16))
+        self.rolagem = self.pintar(tk.Canvas(caixa, width=LARGURA_PAINEL, height=200, bd=0, highlightthickness=0,
+                                             yscrollincrement=20), bg="fundo")
+        self.rolagem.pack(side="left", fill="y")
+        self.barra_rolagem = ttk.Scrollbar(caixa, orient="vertical", command=self.rolagem.yview)
+        self.rolagem.configure(yscrollcommand=self.barra_rolagem.set)
+        lado = self.lado = ttk.Frame(self.rolagem)
+        self.rolagem.create_window(0, 0, window=lado, anchor="nw", width=LARGURA_PAINEL)
+        lado.bind("<Configure>", self.ajustar_rolagem)
+        self.rolagem.bind("<Configure>", self.ajustar_rolagem)
+        self.raiz.bind_all("<MouseWheel>", self.rolar_painel, add="+")
         largura = LARGURA_PAINEL - 30  # descontando o recuo interno dos cartões
 
         # Resultado: faixa na cor da classe, com ícone, título e subtítulo.
@@ -491,6 +537,10 @@ class App:
         self.barras = self.pintar(tk.Canvas(self.cartao_prob.interno, width=largura, height=58,
                                             highlightthickness=0), bg="cartao")
         self.barras.pack(anchor="w")
+        self.linha_geral = self.rotulo(self.cartao_prob.interno, cor="texto2", tamanho=9, wraplength=largura,
+                                       justify="left")
+        if self.geral is not None:
+            self.linha_geral.pack(anchor="w", pady=(4, 0))
 
         self.cartao_tempos = self.cartao(lado, "Desempenho")
         self.tempos = self.rotulo(self.cartao_tempos.interno, "—", cor="texto2", tamanho=9, justify="left")
@@ -502,6 +552,24 @@ class App:
         self.ordem_cartoes = [self.cartao_aviso, self.cartao_itens, self.cartao_descarte,
                               self.cartao_prob, self.cartao_tempos]
         self.cartoes_visiveis: list[tk.Frame] | None = None
+
+    def ajustar_rolagem(self, _evento=None) -> None:
+        """Atualiza a área rolável do painel e mostra a barra só quando o conteúdo não cabe."""
+        alto = self.lado.winfo_reqheight()
+        self.rolagem.configure(scrollregion=(0, 0, LARGURA_PAINEL, alto))
+        precisa = alto > self.rolagem.winfo_height() + 1
+        if precisa and not self.barra_rolagem.winfo_manager():
+            self.barra_rolagem.pack(side="left", fill="y", padx=(4, 0))
+        elif not precisa and self.barra_rolagem.winfo_manager():
+            self.barra_rolagem.pack_forget()
+            self.rolagem.yview_moveto(0)
+
+    def rolar_painel(self, evento: tk.Event) -> None:
+        """Roda do mouse sobre o painel (em qualquer cartão dele) rola o painel."""
+        w = self.raiz.winfo_containing(evento.x_root, evento.y_root)
+        base = str(self.rolagem)
+        if w is not None and (str(w) == base or str(w).startswith(base + ".")) and self.barra_rolagem.winfo_manager():
+            self.rolagem.yview_scroll(-3 if evento.delta > 0 else 3, "units")
 
     def construir_etapas(self) -> None:
         self.etapas = ttk.Frame(self.raiz, padding=(16, 10, 8, 0))
@@ -525,12 +593,13 @@ class App:
                                                                    pady=(10, 0))
         barra = self.pintar(tk.Frame(self.raiz, padx=16, pady=5), bg="topo")
         barra.grid(row=6, column=0, columnspan=2, sticky="ew")
-        # Largura fixa: um nome de arquivo ou URL comprida não alarga a janela.
-        self.nome_arquivo = self.rotulo(barra, "Nenhuma imagem", "topo", width=80, anchor="w")
-        self.nome_arquivo.pack(side="left")
         self.rotulo(barra, "CCC309 – PIVC  ·  UPF 2026/2", "topo", "texto2", 9).pack(side="right")
         self.rotulo(barra, "Ctrl+V colar   ·   Ctrl+S salvar   ·   espaço capturar   ·   ← → fotos",
                     "topo", "texto2", 9).pack(side="right", padx=(0, 28))
+        # width=1 e expand: um nome de arquivo ou URL comprida é cortado em vez de alargar a janela,
+        # e os atalhos à direita continuam visíveis em telas estreitas.
+        self.nome_arquivo = self.rotulo(barra, "Nenhuma imagem", "topo", width=1, anchor="w")
+        self.nome_arquivo.pack(side="left", fill="x", expand=True)
 
     def texto_tema(self) -> None:
         self.botao_tema.config(text="☀  Tema claro" if self.tema == "escuro" else "☾  Tema escuro")
@@ -584,8 +653,7 @@ class App:
         """Abre um vídeo (como a câmera) ou uma foto (e lista as outras fotos da pasta)."""
         self.desligar_camera()
         if p.suffix.lower() in EXT_VIDEO:
-            self.fonte_camera.set(str(p))
-            self.alternar_camera()
+            self.alternar_camera(str(p))  # o campo da câmera continua com a webcam
             return
         self.arquivos = sorted(f for f in p.parent.iterdir() if f.suffix.lower() in EXT)
         self.indice = self.arquivos.index(p) if p in self.arquivos else 0
@@ -627,12 +695,13 @@ class App:
         self.nome_arquivo.config(text=f"{caminho.name}{pos}  ·  {img.shape[1]} x {img.shape[0]}")
         self.atualizar()
 
-    def alternar_camera(self) -> None:
+    def alternar_camera(self, arquivo_video: str | None = None) -> None:
+        """Liga ou desliga a câmera do campo; com `arquivo_video`, toca esse vídeo no lugar dela."""
         if self.camera is not None:
             self.desligar_camera()
             self.nome_arquivo.config(text="Câmera desligada")
             return
-        fonte_video = self.fonte_camera.get().strip() or "0"
+        fonte_video = arquivo_video or self.fonte_camera.get().strip() or "0"
         anterior = self.nome_arquivo.cget("text")
         self.nome_arquivo.config(text=f"Abrindo a câmera {fonte_video}...")
         self.raiz.config(cursor="watch")
@@ -641,6 +710,7 @@ class App:
             if self.clf_fundo is None:
                 self.clf_fundo = Classificador(self.modelo)
                 self.det_fundo = Detector(self.caminho_detector) if self.caminho_detector else None
+                self.geral_fundo = ClassificadorGeral(self.caminho_geral) if self.caminho_geral else None
             self.camera = Camera(fonte_video)
         except OSError as e:
             self.nome_arquivo.config(text=anterior)
@@ -651,7 +721,7 @@ class App:
             self.raiz.config(cursor="")
         self.raiz.focus_set()
         self.arquivos, self.indice = [], -1
-        self.seg, self.itens, self.media, self.ultimo_quadro = None, [], None, 0
+        self.seg, self.itens, self.media, self.media_geral, self.ultimo_quadro = None, [], None, None, 0
         self.tempos_pesada, self.t_quadro, self.fps = {}, None, 0.0
         self.geracao += 1
         self.botao_camera.config(text="Parar vídeo" if self.camera.arquivo else "Desligar câmera")
@@ -669,7 +739,7 @@ class App:
             self.raiz.after_cancel(self.agendado_camera)
             self.agendado_camera = None
         self.geracao += 1  # descarta a análise que ainda estiver rodando
-        self.media = None
+        self.media = self.media_geral = None
         self.botao_camera.config(text="Ligar câmera")
         self.botao_capturar.state(["disabled"])
 
@@ -713,7 +783,7 @@ class App:
 
     def mostrar_frac(self) -> float:
         frac = round(self.frac.get(), 2)
-        self.frac_txt.config(text="100%  (imagem inteira)" if frac >= 1 else f"{frac:.0%}  (centro)")
+        self.frac_txt.config(text="100% (imagem inteira)" if frac >= 1 else f"{frac:.0%} (centro)")
         return frac
 
     def atualizar(self, ao_vivo: bool = False) -> None:
@@ -749,24 +819,30 @@ class App:
             self.t_quadro = agora
 
         t0 = time.perf_counter()
-        probs = self.clf.probabilidades(recorte_central(self.img, frac))
+        area = recorte_central(self.img, frac)
+        probs = self.clf.probabilidades(area)
+        p_geral = self.geral.probabilidades(area) if self.geral else None
         t_clf = (time.perf_counter() - t0) * 1000
         if ao_vivo:
             self.media = probs if self.media is None else SUAVIZACAO * probs + (1 - SUAVIZACAO) * self.media
             probs = self.media
-        i = int(np.argmax(probs))
-        self.previsao = (self.clf.nomes[i], float(probs[i]))
+            if p_geral is not None:
+                self.media_geral = (p_geral if self.media_geral is None else
+                                    SUAVIZACAO * p_geral + (1 - SUAVIZACAO) * self.media_geral)
+                p_geral = self.media_geral
+        self.decisao = decidir(probs, self.clf.nomes, p_geral)
+        self.previsao = (self.decisao.classe, self.decisao.confianca)
 
         metodo = METODOS[self.metodo.get()]
         if ao_vivo:
-            self.analisar_em_segundo_plano(self.img, frac, metodo, probs.copy())
+            self.analisar_em_segundo_plano(self.img, frac, metodo, self.decisao)
         else:
             detector = self.det if self.varios.get() else None
             self.itens, self.seg, self.tempos_pesada = analise_pesada(
-                self.img, frac, metodo, detector, self.clf, self.destacar.get(), probs)
+                self.img, frac, metodo, detector, self.clf, self.geral, self.destacar.get(), self.decisao)
         self.exibir(probs, t_clf, ao_vivo)
 
-    def analisar_em_segundo_plano(self, img: np.ndarray, frac: float, metodo: str, probs: np.ndarray) -> None:
+    def analisar_em_segundo_plano(self, img: np.ndarray, frac: float, metodo: str, toda: Decisao) -> None:
         """Na câmera, detecção e segmentação rodam numa thread (levam centenas de ms) e a tela
         mostra o resultado do último quadro já analisado."""
         nova, self.pesada_nova = self.pesada_nova, None
@@ -782,7 +858,7 @@ class App:
         def tarefa() -> None:
             try:
                 self.pesada_nova = (geracao, *analise_pesada(img, frac, metodo, detector, self.clf_fundo,
-                                                             destacar, probs))
+                                                             self.geral_fundo, destacar, toda))
             finally:
                 self.ocupada = False
 
@@ -841,21 +917,24 @@ class App:
                 descarte = f"Separe os itens antes de descartar: {', '.join(partes[:-1])} e {partes[-1]}."
             itens_baixos = sorted({it.nome.lower() if it.identificado else "item não identificado"
                                    for it in self.itens if round(it.confianca, 2) <
-                                   (LIMIAR_DETECTOR if it.pelo_detector else LIMIAR_CONFIANCA)})
+                                   (LIMIAR_DETECTOR if it.pelo_objeto else LIMIAR_CONFIANCA)})
             aviso = (f"Confiança baixa em: {', '.join(itens_baixos)}. Aproxime o objeto ou confira "
                      "a resposta." if itens_baixos else "")
-            self.titulo_prob.config(text="PROBABILIDADES DA ÁREA ANALISADA")
+            self.titulo_prob.config(text="CLASSIFICADOR DA EQUIPE  ·  ÁREA ANALISADA")
         else:
-            baixa = round(conf, 2) < LIMIAR_CONFIANCA  # pelo valor exibido: "85% (baixa)" confundiria
+            d = self.decisao
+            limiar = LIMIAR_DETECTOR if d.fonte == "geral" else LIMIAR_CONFIANCA
+            baixa = round(conf, 2) < limiar  # pelo valor exibido: "85% (baixa)" confundiria
             classes = {nome}
             cor, icone_txt, titulo = CORES.get(nome, NEUTRO), ICONES.get(nome, ICONES[None]), ROTULOS.get(nome, nome)
-            sub = f"Confiança {conf:.0%}" + ("  ·  baixa" if baixa else "")
+            sub = (f"{d.nome}  ·  confiança {conf:.0%}" if d.nome else f"Confiança {conf:.0%}") + (
+                "  ·  baixa" if baixa else "")
             descarte = DESCARTE.get(nome, "—")
             aviso = ("" if not baixa else
                      "Confiança baixa: o modelo não tem certeza. Aproxime o objeto ou diminua a área "
                      "analisada. Rejeitos (papel higiênico, fralda, guardanapo sujo) não são "
                      "recicláveis: vão no lixo comum.")
-            self.titulo_prob.config(text="PROBABILIDADES")
+            self.titulo_prob.config(text="CLASSIFICADOR DA EQUIPE")
         if ao_vivo:
             aviso = ""  # ao vivo ele piscaria e faria o painel pular; a faixa já diz "baixa"
         self.pintar_faixa(cor, icone_txt, titulo, sub)
@@ -863,6 +942,8 @@ class App:
         self.descarte.config(text=descarte)
         self.desenhar_lixeiras(classes)
         self.desenhar_barras(probs)
+        if self.geral is not None:
+            self.linha_geral.config(text=self.texto_geral())
         if self.itens:
             self.desenhar_lista()
         self.aviso_seg.config(text="Objeto não localizado; classificação feita na área analisada."
@@ -877,6 +958,15 @@ class App:
         self.mostrar_cartoes(visiveis)
         self.mostrar()
         self.mostrar_miniaturas()
+
+    def texto_geral(self) -> str:
+        """O que o classificador geral achou da área analisada (aparece abaixo das barras)."""
+        d = self.decisao
+        if d.fonte == "geral":
+            objeto = d.nome.lower() if d.nome else ("um alimento" if d.classe == "organico" else "uma embalagem")
+            return f"Classificador geral (ImageNet): reconheceu {objeto} ({d.confianca:.0%}); a resposta vem dele."
+        return ("Classificador geral (ImageNet): nenhum alimento ou embalagem com segurança; vale o "
+                "classificador da equipe.")
 
     def desenhar_lista(self) -> None:
         """Uma linha por item: bolinha na cor da classe, nome e uma etiqueta com classe e confiança."""
@@ -1029,7 +1119,8 @@ class App:
             pontos = np.round(self.seg.contorno * escala).astype(np.int32)
             cv2.drawContours(rgb, [pontos], -1, cor, espessura + 1, cv2.LINE_AA)
             bx, by, _, _ = self.seg.bbox
-            rotulos.append((f"{ROTULOS.get(nome, nome)} {conf:.0%}", cor, int(bx * escala), int(by * escala)))
+            objeto = f"{self.decisao.nome} · " if self.decisao and self.decisao.nome else ""
+            rotulos.append((f"{objeto}{ROTULOS.get(nome, nome)} {conf:.0%}", cor, int(bx * escala), int(by * escala)))
 
         imagem = Image.fromarray(rgb)
         f = self.fonte_px(int(np.clip(min(h2, w2) / 28, 14, 24 if tamanho else 120)))
@@ -1085,7 +1176,11 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--modelo", default=str(RAIZ / "models" / "binario.onnx"))
     p.add_argument("--detector", default=str(RAIZ / "models" / "detector.onnx"),
-                   help="YOLO de detecção (COCO) em ONNX; sem ele, o app analisa só a imagem toda")
+                   help="YOLO de detecção em ONNX (Open Images V7 ou COCO); sem ele, o app analisa só a "
+                        "imagem toda")
+    p.add_argument("--geral", default=str(RAIZ / "models" / "geral.onnx"),
+                   help="Classificador geral (YOLO11s-cls, ImageNet) em ONNX; sem ele, só o classificador da equipe "
+                        "decide a categoria")
     p.add_argument("--camera", help="Liga a câmera ao abrir: índice (0, 1...) ou URL do vídeo (ex.: DroidCam)")
     p.add_argument("--tema", choices=list(TEMAS), default="escuro")
     a = p.parse_args()
@@ -1098,7 +1193,10 @@ def main() -> None:
     detector = a.detector if Path(a.detector).exists() else None
     if detector is None:
         print(f"Detector não encontrado ({a.detector}): \"Vários itens\" fica desativado.", file=sys.stderr)
-    app = App(raiz, a.modelo, detector, a.camera or "0", a.tema)
+    geral = a.geral if Path(a.geral).exists() else None
+    if geral is None:
+        print(f"Classificador geral não encontrado ({a.geral}): só o da equipe decide.", file=sys.stderr)
+    app = App(raiz, a.modelo, detector, a.camera or "0", a.tema, geral)
     if a.camera is not None:
         raiz.after(100, app.alternar_camera)
     raiz.mainloop()
