@@ -1,8 +1,8 @@
 # Recicla.ai
 
-Classificação de resíduos domésticos em **orgânico** ou **reciclável** com visão
-computacional. O projeto usa um classificador YOLO leve (`yolo11n-cls`) treinado pela equipe,
-exportado para ONNX e executado com OpenCV (`cv2.dnn`).
+Separação de resíduos domésticos em **orgânico**, **reciclável** ou **rejeito** com visão
+computacional. O projeto usa um classificador YOLO leve (`yolo11n-cls`) treinado pela equipe e
+um detector YOLOv8s pré-treinado, ambos exportados para ONNX e executados com OpenCV (`cv2.dnn`).
 
 O app recebe uma foto, um vídeo ou a imagem da câmera e mostra a resposta com a confiança e
 onde descartar. Quando a imagem tem **vários itens** (por exemplo, uma casca de banana dentro
@@ -77,7 +77,7 @@ A segmentação é só visual: recortar a imagem por ela antes de classificar n�
 | Requisito | Como o projeto atende |
 |---|---|
 | OpenCV com deep learning | Duas redes executadas com `cv2.dnn`: o classificador YOLO11n-cls treinado pela equipe e o detector YOLOv8s (Open Images V7, 601 classes) para vários itens |
-| Interface gráfica | [`scripts/app.py`](scripts/app.py) (Tkinter com tema Sun Valley, escuro ou claro): foto, vídeo, câmera ao vivo e imagem colada; painel com itens, lixeiras da coleta seletiva, probabilidades e desempenho |
+| Interface gráfica | [`scripts/app.py`](scripts/app.py) (Tkinter com tema Sun Valley, escuro ou claro): foto, vídeo, câmera ao vivo e imagem colada; painel com itens, lixeiras da coleta seletiva, probabilidades e desempenho; dicas em cada controle; salva o resultado |
 | Aplicabilidade prática | Diz se cada resíduo é orgânico, reciclável ou rejeito e onde descartar (cores da Resolução CONAMA 275/2001); com itens misturados, avisa para separar |
 | Filtros e segmentação | Filtro bilateral, filtro gaussiano, limiar de Otsu, GrabCut, morfologia e contornos; "Mostrar etapas" exibe cada etapa |
 | Arquivos diferentes dos testados | Fotos JPG, PNG, BMP, WEBP e TIFF de qualquer tamanho (inclusive em tons de cinza, com transparência ou 16 bits), vídeos MP4, AVI, MOV, MKV e WEBM, webcam, celular (DroidCam) e área de transferência |
@@ -149,7 +149,8 @@ python scripts/app.py --tema claro                               # tema claro (m
 A janela abre maximizada, com tema escuro no estilo do Windows 11 (Sun Valley); o botão no
 canto superior direito troca para o tema claro. O painel à direita mostra o resultado, os itens
 encontrados, as lixeiras da coleta seletiva que servem para o resultado (acesas), as
-probabilidades e o tempo de cada etapa.
+probabilidades e o tempo de cada etapa. Parar o mouse sobre qualquer controle mostra uma dica do
+que ele faz, e a barra de status lista os atalhos (Ctrl+V, Ctrl+S, espaço, setas).
 
 - **Abrir arquivo** abre uma foto (JPG, PNG, BMP, WEBP ou TIFF) ou um vídeo (MP4, AVI,
   MOV, MKV ou WEBM, tocado no ritmo original e analisado quadro a quadro). Com fotos, `‹` e
@@ -162,6 +163,8 @@ probabilidades e o tempo de cada etapa.
   algumas vezes por segundo; com Otsu, quase todo quadro). O painel mostra os quadros por
   segundo e o tempo de cada etapa.
 - **Capturar** (ou espaço) congela o quadro atual da câmera ou do vídeo e o analisa como foto.
+- **Salvar** (Ctrl+S) grava o resultado (a imagem com contornos e etiquetas) em PNG ou JPEG, na
+  resolução original.
 - O resultado vem com a cor da lixeira e onde descartar (cores da Resolução CONAMA 275/2001:
   marrom para orgânico, azul, vermelho, verde e amarelo para os recicláveis, cinza para rejeito).
 - **Área analisada** começa em 100% (imagem inteira). Diminuir o controle deslizante faz o

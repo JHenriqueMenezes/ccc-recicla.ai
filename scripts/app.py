@@ -163,6 +163,41 @@ def retangulo_arredondado(c: tk.Canvas, x0: float, y0: float, x1: float, y1: flo
     c.create_polygon(pontos, smooth=True, **kw)
 
 
+class Dica:
+    """Balão de ajuda que aparece quando o mouse para sobre um controle."""
+
+    def __init__(self, widget: tk.Misc, texto: str):
+        self.widget, self.texto = widget, texto
+        self.janela: tk.Toplevel | None = None
+        self.agendado: str | None = None
+        widget.bind("<Enter>", self.agendar, add="+")
+        widget.bind("<Leave>", self.esconder, add="+")
+        widget.bind("<ButtonPress>", self.esconder, add="+")
+
+    def agendar(self, _evento=None) -> None:
+        self.esconder()
+        self.agendado = self.widget.after(500, self.mostrar)
+
+    def mostrar(self) -> None:
+        self.agendado = None
+        x = self.widget.winfo_rootx() + 8
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self.janela = tk.Toplevel(self.widget)
+        self.janela.wm_overrideredirect(True)
+        self.janela.wm_geometry(f"+{x}+{y}")
+        tk.Label(self.janela, text=self.texto, justify="left", wraplength=340, bg="#2b2b2b", fg="#f2f2f2",
+                 font=(FONTE, 9), padx=10, pady=6, highlightthickness=1,
+                 highlightbackground="#4a4a4a").pack()
+
+    def esconder(self, _evento=None) -> None:
+        if self.agendado:
+            self.widget.after_cancel(self.agendado)
+            self.agendado = None
+        if self.janela is not None:
+            self.janela.destroy()
+            self.janela = None
+
+
 class Camera:
     """Lê os quadros numa thread e guarda só o mais recente, para o vídeo não acumular atraso.
 
@@ -211,11 +246,13 @@ class App:
     def __init__(self, raiz: tk.Tk, modelo: str, detector: str | None = None, camera: str = "0",
                  tema: str = "escuro"):
         self.raiz = raiz
+        self.modelo, self.caminho_detector = modelo, detector
         self.clf = Classificador(modelo)
         self.det = Detector(detector) if detector else None
-        # A thread da câmera usa instâncias próprias: a mesma rede não pode rodar em duas threads.
-        self.clf_fundo = Classificador(modelo)
-        self.det_fundo = Detector(detector) if detector else None
+        # A thread da câmera usa instâncias próprias (a mesma rede não pode rodar em duas threads),
+        # carregadas só quando a câmera liga pela primeira vez: o app abre mais rápido.
+        self.clf_fundo: Classificador | None = None
+        self.det_fundo: Detector | None = None
 
         self.img: np.ndarray | None = None
         self.seg: Segmentacao | None = None
@@ -274,6 +311,8 @@ class App:
         raiz.bind("<space>", self.tecla(self.capturar))
         raiz.bind("<Control-v>", self.tecla(self.colar))
         raiz.bind("<Control-V>", self.tecla(self.colar))
+        raiz.bind("<Control-s>", self.tecla(self.salvar))
+        raiz.bind("<Control-S>", self.tecla(self.salvar))
         self.atualizar()
 
     # Construção da interface
@@ -315,10 +354,11 @@ class App:
         self.icone_topo = ImageTk.PhotoImage(icone(40))
         self.pintar(tk.Label(topo, image=self.icone_topo, bd=0), bg="topo").pack(side="left")
         self.rotulo(topo, "Recicla.ai", "topo", tamanho=20, negrito=True).pack(side="left", padx=(10, 0))
-        self.rotulo(topo, "Orgânico ou reciclável? Separação de resíduos com visão computacional", "topo",
-                    "texto2", 11).pack(side="left", padx=(14, 0), pady=(6, 0))
+        self.rotulo(topo, "Orgânico, reciclável ou rejeito? Separação de resíduos com visão computacional",
+                    "topo", "texto2", 11).pack(side="left", padx=(14, 0), pady=(6, 0))
         self.botao_tema = self.botao(topo, "", self.alternar_tema)
         self.botao_tema.pack(side="right")
+        Dica(self.botao_tema, "Troca entre o tema escuro e o claro (o claro costuma ler melhor em projetor).")
         self.texto_tema()
         modelos = "Classificador + detector" if self.det else "Classificador"
         self.rotulo(topo, f"{modelos}  ·  OpenCV {cv2.__version__} (cv2.dnn)  ·  CPU", "topo", "texto2",
@@ -329,48 +369,75 @@ class App:
         entrada = ttk.Frame(self.raiz, padding=(16, 12, 16, 4))
         entrada.grid(row=1, column=0, columnspan=2, sticky="ew")
         acento = "Accent.TButton" if sv_ttk else "TButton"
-        self.botao(entrada, "Abrir arquivo", self.escolher, style=acento).pack(side="left")
-        self.botao(entrada, "Colar  Ctrl+V", self.colar).pack(side="left", padx=(6, 0))
-        self.botao(entrada, "‹", lambda: self.navegar(-1), width=3).pack(side="left", padx=(12, 0))
-        self.botao(entrada, "›", lambda: self.navegar(1), width=3).pack(side="left", padx=(4, 0))
+
+        def colocar(w: tk.Misc, dica: str, **pack) -> tk.Misc:
+            w.pack(side="left", **pack)
+            Dica(w, dica)
+            return w
+
+        colocar(self.botao(entrada, "Abrir arquivo", self.escolher, style=acento),
+                "Abre uma foto (JPG, PNG, BMP, WEBP, TIFF) ou um vídeo (MP4, AVI, MOV, MKV, WEBM).")
+        colocar(self.botao(entrada, "Colar  Ctrl+V", self.colar),
+                "Analisa uma imagem copiada (no navegador: botão direito > Copiar imagem) ou um "
+                "arquivo copiado no Explorador.", padx=(6, 0))
+        colocar(self.botao(entrada, "‹", lambda: self.navegar(-1), width=3),
+                "Foto anterior da mesma pasta (seta para a esquerda).", padx=(12, 0))
+        colocar(self.botao(entrada, "›", lambda: self.navegar(1), width=3),
+                "Próxima foto da mesma pasta (seta para a direita).", padx=(4, 0))
         ttk.Separator(entrada, orient="vertical").pack(side="left", fill="y", padx=16, pady=2)
         ttk.Label(entrada, text="Câmera", style="Fundo.TLabel").pack(side="left")
         self.fonte_camera = tk.StringVar(value=camera)
-        campo = ttk.Entry(entrada, textvariable=self.fonte_camera, width=28)
-        campo.pack(side="left", padx=8)
+        campo = colocar(ttk.Entry(entrada, textvariable=self.fonte_camera, width=28),
+                        "0, 1... para webcams, ou a URL do vídeo do celular (DroidCam: "
+                        "http://IP_DO_CELULAR:4747/video). Enter liga a câmera.", padx=8)
         campo.bind("<Return>", lambda _: self.alternar_camera())
-        self.botao_camera = self.botao(entrada, "Ligar câmera", self.alternar_camera, width=15)
-        self.botao_camera.pack(side="left")
-        self.botao_capturar = self.botao(entrada, "Capturar  espaço", self.capturar)
-        self.botao_capturar.pack(side="left", padx=(6, 0))
+        self.botao_camera = colocar(self.botao(entrada, "Ligar câmera", self.alternar_camera, width=15),
+                                    "Classifica o vídeo ao vivo; a resposta é a média dos últimos quadros.")
+        self.botao_capturar = colocar(self.botao(entrada, "Capturar  espaço", self.capturar),
+                                      "Congela o quadro atual e o analisa como foto.", padx=(6, 0))
         self.botao_capturar.state(["disabled"])
+        ttk.Separator(entrada, orient="vertical").pack(side="left", fill="y", padx=16, pady=2)
+        colocar(self.botao(entrada, "Salvar  Ctrl+S", self.salvar),
+                "Salva a imagem com os contornos e as etiquetas, na resolução original.")
 
         opcoes = ttk.Frame(self.raiz, padding=(16, 6, 16, 10))
         opcoes.grid(row=2, column=0, columnspan=2, sticky="ew")
-        ttk.Label(opcoes, text="Área analisada", style="Fundo.TLabel").pack(side="left")
+        dica_area = ("Parte central da imagem que o app analisa. 100% = imagem inteira; diminua para "
+                     "focar num objeto no centro, ignorando o fundo.")
+        Dica(ttk.Label(opcoes, text="Área analisada", style="Fundo.TLabel"), dica_area).widget.pack(side="left")
         self.frac = tk.DoubleVar(value=1.0)
-        ttk.Scale(opcoes, from_=0.3, to=1.0, variable=self.frac, length=170, takefocus=False,
-                  command=lambda _=None: self.atualizar_depois()).pack(side="left", padx=(10, 8))
+        escala = ttk.Scale(opcoes, from_=0.3, to=1.0, variable=self.frac, length=170, takefocus=False,
+                           command=lambda _=None: self.atualizar_depois())
+        colocar(escala, dica_area, padx=(10, 8))
         self.frac_txt = ttk.Label(opcoes, width=22, style="Fraco.TLabel")
         self.frac_txt.pack(side="left")
         chave = "Switch.TCheckbutton" if sv_ttk else "TCheckbutton"
         self.varios = tk.BooleanVar(value=self.det is not None)
-        caixa = ttk.Checkbutton(opcoes, text="Vários itens", variable=self.varios, style=chave,
-                                command=self.atualizar, takefocus=False)
-        caixa.pack(side="left", padx=(8, 0))
+        caixa = colocar(ttk.Checkbutton(opcoes, text="Vários itens", variable=self.varios, style=chave,
+                                        command=self.atualizar, takefocus=False),
+                        "Um detector (YOLOv8s, Open Images V7) acha e nomeia cada objeto, e o "
+                        "classificador decide o material dos que precisam. Desligado, o app dá uma "
+                        "resposta só para a área analisada." if self.det else
+                        "Indisponível: falta o arquivo models/detector.onnx.", padx=(8, 0))
         if self.det is None:
             caixa.state(["disabled"])
         self.destacar = tk.BooleanVar(value=True)
-        ttk.Checkbutton(opcoes, text="Destacar objeto", variable=self.destacar, style=chave,
-                        command=self.atualizar, takefocus=False).pack(side="left", padx=(18, 6))
+        colocar(ttk.Checkbutton(opcoes, text="Destacar objeto", variable=self.destacar, style=chave,
+                                command=self.atualizar, takefocus=False),
+                "Desenha o contorno de cada objeto com segmentação clássica (filtro bilateral, "
+                "GrabCut ou Otsu, morfologia, contornos). É só visual: não muda a classificação.",
+                padx=(18, 6))
         self.metodo = tk.StringVar(value="GrabCut")
-        combo = ttk.Combobox(opcoes, textvariable=self.metodo, values=list(METODOS),
-                             state="readonly", width=8, takefocus=False)
-        combo.pack(side="left")
+        combo = colocar(ttk.Combobox(opcoes, textvariable=self.metodo, values=list(METODOS),
+                                     state="readonly", width=8, takefocus=False),
+                        "GrabCut: modelos de cor e corte em grafo; contorno mais fiel, ~100–400 ms.\n"
+                        "Otsu: limiar automático pelo histograma; ~10 ms, bom para fundo liso.")
         combo.bind("<<ComboboxSelected>>", lambda _: self.atualizar())
         self.mostrar_etapas = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opcoes, text="Mostrar etapas", variable=self.mostrar_etapas, style=chave,
-                        command=self.atualizar, takefocus=False).pack(side="left", padx=(18, 0))
+        colocar(ttk.Checkbutton(opcoes, text="Mostrar etapas", variable=self.mostrar_etapas, style=chave,
+                                command=self.atualizar, takefocus=False),
+                "Mostra as etapas da segmentação: imagem reduzida, filtro bilateral, máscara e "
+                "maior contorno.", padx=(18, 0))
 
     def construir_visor(self) -> None:
         # Ocupa o espaço que sobrar; a imagem acompanha o tamanho da janela.
@@ -386,7 +453,9 @@ class App:
         largura = LARGURA_PAINEL - 30  # descontando o recuo interno dos cartões
 
         # Resultado: faixa na cor da classe, com ícone, título e subtítulo.
-        self.faixa = tk.Frame(lado, bg=NEUTRO, width=LARGURA_PAINEL)
+        # Sem width fixo: no Tk, reconfigurar um Frame com width refaz o pedido de tamanho dele
+        # (largura fixa, altura zero) por cima do tamanho dos filhos, e a faixa sumia na câmera.
+        self.faixa = tk.Frame(lado, bg=NEUTRO)
         self.faixa.pack(fill="x")
         self.faixa_icone = tk.Label(self.faixa, text=ICONES[None], font=("Segoe UI Symbol", 34),
                                     fg="white", bg=NEUTRO, width=2)
@@ -457,10 +526,11 @@ class App:
         barra = self.pintar(tk.Frame(self.raiz, padx=16, pady=5), bg="topo")
         barra.grid(row=6, column=0, columnspan=2, sticky="ew")
         # Largura fixa: um nome de arquivo ou URL comprida não alarga a janela.
-        self.nome_arquivo = self.rotulo(barra, "Nenhuma imagem", "topo", width=110, anchor="w")
+        self.nome_arquivo = self.rotulo(barra, "Nenhuma imagem", "topo", width=80, anchor="w")
         self.nome_arquivo.pack(side="left")
-        self.rotulo(barra, "CCC309 – Processamento de Imagens e Visão Computacional  ·  UPF 2026/2", "topo",
-                    "texto2", 9).pack(side="right")
+        self.rotulo(barra, "CCC309 – PIVC  ·  UPF 2026/2", "topo", "texto2", 9).pack(side="right")
+        self.rotulo(barra, "Ctrl+V colar   ·   Ctrl+S salvar   ·   espaço capturar   ·   ← → fotos",
+                    "topo", "texto2", 9).pack(side="right", padx=(0, 28))
 
     def texto_tema(self) -> None:
         self.botao_tema.config(text="☀  Tema claro" if self.tema == "escuro" else "☾  Tema escuro")
@@ -568,6 +638,9 @@ class App:
         self.raiz.config(cursor="watch")
         self.raiz.update_idletasks()
         try:
+            if self.clf_fundo is None:
+                self.clf_fundo = Classificador(self.modelo)
+                self.det_fundo = Detector(self.caminho_detector) if self.caminho_detector else None
             self.camera = Camera(fonte_video)
         except OSError as e:
             self.nome_arquivo.config(text=anterior)
@@ -729,11 +802,13 @@ class App:
                 c.pack(fill="x", pady=(10, 0))
 
     def pintar_faixa(self, cor: str, icone_txt: str, titulo: str, sub: str) -> None:
-        for w in self.widgets_faixa:
-            w.config(bg=cor)
-        self.faixa_icone.config(text=icone_txt)
-        self.resultado.config(text=titulo)
-        self.subtitulo.config(text=sub)
+        # Só reconfigura o que mudou: na câmera isto roda a cada quadro.
+        if self.faixa.cget("bg") != cor:
+            for w in self.widgets_faixa:
+                w.config(bg=cor)
+        for w, texto in ((self.faixa_icone, icone_txt), (self.resultado, titulo), (self.subtitulo, sub)):
+            if w.cget("text") != texto:
+                w.config(text=texto)
 
     def exibir_vazio(self) -> None:
         self.pintar_faixa(NEUTRO, ICONES[None], "Aguardando", "Abra uma imagem para começar")
@@ -781,6 +856,8 @@ class App:
                      "analisada. Rejeitos (papel higiênico, fralda, guardanapo sujo) não são "
                      "recicláveis: vão no lixo comum.")
             self.titulo_prob.config(text="PROBABILIDADES")
+        if ao_vivo:
+            aviso = ""  # ao vivo ele piscaria e faria o painel pular; a faixa já diz "baixa"
         self.pintar_faixa(cor, icone_txt, titulo, sub)
         self.aviso.config(text=aviso)
         self.descarte.config(text=descarte)
@@ -889,12 +966,37 @@ class App:
         self.visor.config(image=self.foto)
 
     def mostrar(self) -> None:
+        self.foto = ImageTk.PhotoImage(self.renderizar(self.tam_visor))
+        self.visor.config(image=self.foto)
+
+    def salvar(self) -> None:
+        """Salva o resultado (imagem com área, contornos e etiquetas) na resolução original."""
+        if self.img is None:
+            messagebox.showinfo("Recicla.ai", "Abra uma imagem antes de salvar.")
+            return
+        caminho = filedialog.asksaveasfilename(
+            title="Salvar resultado", defaultextension=".png",
+            initialfile=f"recicla_{time.strftime('%Y%m%d_%H%M%S')}.png",
+            filetypes=[("PNG", "*.png"), ("JPEG", "*.jpg *.jpeg")])
+        if not caminho:
+            return
+        try:
+            self.renderizar(None).save(caminho)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("Recicla.ai", f"Não consegui salvar:\n{e}")
+            return
+        self.nome_arquivo.config(text=f"Resultado salvo em {caminho}")
+
+    def renderizar(self, tamanho: tuple[int, int] | None) -> Image.Image:
+        """Imagem com a área analisada, os contornos e as etiquetas. Com `tamanho`, cabe nele (o
+        visor); sem, fica na resolução original (para salvar), com traços e letras proporcionais."""
         frac = round(self.frac.get(), 2)
         rgb = cv2.cvtColor(self.img, cv2.COLOR_BGR2RGB)
         h, w = rgb.shape[:2]
-        escala = min(self.tam_visor[0] / w, self.tam_visor[1] / h)
-        interp = cv2.INTER_AREA if escala < 1 else cv2.INTER_LINEAR
-        rgb = cv2.resize(rgb, (max(1, int(w * escala)), max(1, int(h * escala))), interpolation=interp)
+        escala = 1.0 if tamanho is None else min(tamanho[0] / w, tamanho[1] / h)
+        if escala != 1.0:
+            interp = cv2.INTER_AREA if escala < 1 else cv2.INTER_LINEAR
+            rgb = cv2.resize(rgb, (max(1, int(w * escala)), max(1, int(h * escala))), interpolation=interp)
         h2, w2 = rgb.shape[:2]
         espessura = max(2, round(min(h2, w2) / 200))
         if frac < 1:
@@ -903,7 +1005,7 @@ class App:
             escuro = (rgb * 0.45).astype(np.uint8)
             escuro[y:y + ch, x:x + cw] = rgb[y:y + ch, x:x + cw]
             rgb = escuro
-            cv2.rectangle(rgb, (x, y), (x + cw, y + ch), (255, 255, 255), 2)
+            cv2.rectangle(rgb, (x, y), (x + cw, y + ch), (255, 255, 255), espessura)
 
         rotulos = []
         if self.itens:
@@ -930,12 +1032,11 @@ class App:
             rotulos.append((f"{ROTULOS.get(nome, nome)} {conf:.0%}", cor, int(bx * escala), int(by * escala)))
 
         imagem = Image.fromarray(rgb)
-        f = self.fonte_px(int(np.clip(min(h2, w2) / 28, 14, 24)))
+        f = self.fonte_px(int(np.clip(min(h2, w2) / 28, 14, 24 if tamanho else 120)))
         ocupados: list[tuple[int, int, int, int]] = []
         for rotulo in rotulos:
             self.escrever_rotulo(imagem, f, *rotulo, ocupados)
-        self.foto = ImageTk.PhotoImage(imagem)
-        self.visor.config(image=self.foto)
+        return imagem
 
     @staticmethod
     def escrever_rotulo(imagem: Image.Image, f: ImageFont.ImageFont, texto: str, cor: tuple[int, int, int],
