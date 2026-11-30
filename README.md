@@ -22,7 +22,7 @@ Prof. Dr. Rafael Rieder. Equipe: João Menezes, Guilherme Vieira e Pablo Jung.
 
 ## 🎥 Vídeo de demonstração
 
-[Vídeo](https://youtu.be/n9o8BVEC7hs?si=r2quTPATWGl3-fOJ)
+[Vídeo](https://youtu.be/T1FK2XrbiQ8?si=hlLqr6kqa15VpBsT)
 
 
 ## Como funciona
